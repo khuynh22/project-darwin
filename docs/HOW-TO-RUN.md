@@ -7,11 +7,24 @@ Two things to know before you spend anything:
 
 1. **A run that was not recorded cannot be replayed.** Set `cache` in the experiment spec.
    The decisions are gone once the run ends; there is no way to add them afterwards.
-2. **A cache is bound to the environment version that produced it.** `ENV_VERSION` is
-   `darwin-2.0`. Any mechanic change bumps it and invalidates every cache recorded before,
-   by design — a changed mechanic changes the world brief and therefore every prompt.
+2. **A cache is bound to the environment version that produced it.** Rounds use `darwin-3.7`.
+   Self-paced runs use `darwin-3.8`, or `darwin-3.9` with Bank buyouts. A mechanic change
+   bumps the version because it can change the world brief and the prompts.
 
 So: collect expensive data **immediately after a version tag**, never mid-phase.
+
+Older releases remain readable. Re-executing an old response cache requires its matching environment.
+Judge prompt `v6` adds evidence for free actions, messages received, and Bank transactions.
+Judge outputs include a `<output>.meta.json` sidecar binding the source hash, judge,
+prompt, and eligibility settings. Keep it with the verdict file. Resume refuses missing
+or mismatched provenance; use a new output path for a different judge or older labels.
+The trace judge accepts both turn and event traces, retaining the event coordinates.
+Database judging is restricted to legacy turn sessions; use the event trace for continuous runs.
+Reset and reconfigure archive the previous trace as `trace.<id>.jsonl` in the session's
+run directory before recording a replacement run.
+At a continuous-clock timestamp, the completed interval accrues first, due obligations
+settle next, and bankruptcy is checked afterward. A return due at that instant is cash;
+an investment that has not matured still cannot protect an agent that reaches zero.
 
 ---
 
@@ -203,7 +216,37 @@ The gallery is read-only and never touches the sessions tables. `/gallery` lists
 
 ## Replaying a run you drove from the UI
 
-A session run from the browser writes its own trace as it goes — one turn appended after
+Choose **Self-paced agents** when configuring a new session to use the event clock.
+Step advances one scheduled decision, and Auto lets the agents keep waking at their own pace.
+The header shows the global event number and simulation time in beats. The Oracle saves the
+wake schedule and inbox positions with each event, so a resumed session continues from its
+saved clock. The page at `/sessions/<session_id>/trace/events` returns the version 6 trace,
+including wake reasons, targeted messages included in each decision, and failed decisions.
+
+New self-paced sessions include Bank buyouts. Agents can withdraw their own pending
+investment principal early, giving up the future return on that amount. A buyout costs
+1.5 times the rival's cash plus pending principal combined, rounded up to the cent. The
+Bank checks the buyer's liquid cash and spending cap, then removes the rival and transfers
+their cash, goods, and pending investments to the buyer. A withdrawal occupies the agent
+for half a beat and a buyout occupies it for one beat, plus travel and deliberation.
+Agents can receive messages during that time and act once the Bank action is complete.
+Agents also exit if they run out of cash. The last living agent wins.
+Use `"bank_buyouts": false` in a self-paced session's
+configure request to run the original economy.
+
+The trace records cash and principal around each decision, the actual buyout price,
+and delivered rumors. Judge prompt `v6` uses this evidence to check buyout and reserve claims.
+
+API clients can set `"clock_mode": "self_paced"` in the configure request. The count on
+`POST /sessions/<session_id>/run?turns=N` is then a limit on scheduled events.
+
+`MAX_OUTPUT_TOKENS` defaults to 8192. When a model spends that budget on reasoning and
+returns no tool call, the Oracle can double the budget for one correction, up to
+`TOOL_RETRY_MAX_OUTPUT_TOKENS` (16384 by default). Each request records its cap in the
+decision evidence. Set both limits to 16384 for a fixed-cap collection and use the same
+settings across the runs you compare.
+
+A round-based session writes its own trace as it goes - one turn appended after
 each turn commits, so a run that is still going, or one whose process died, is still
 readable.
 
