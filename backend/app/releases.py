@@ -54,9 +54,7 @@ class Release:
     turns: list[TurnRecord]
 
 
-# Keyed by (path, mtime): a republished release is picked up without a restart,
-# and a gallery page load does not re-parse a 2000-line trace per request.
-_CACHE: dict[tuple[str, float], Release] = {}
+_CACHE: dict[tuple[str, int, int], Release] = {}
 
 
 def _trace_path(root: Path, run_id: str) -> Path:
@@ -66,11 +64,11 @@ def _trace_path(root: Path, run_id: str) -> Path:
 def load_release(root: Path, run_id: str) -> Release | None:
     path = _trace_path(root, run_id)
     try:
-        mtime = path.stat().st_mtime
+        stat = path.stat()
     except OSError:
         return None
 
-    key = (str(path), mtime)
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
