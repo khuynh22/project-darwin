@@ -1,4 +1,7 @@
+import asyncio
 import json
+
+import pytest
 
 from app.judge.batch import judge_trace
 from app.judge.factory import build_judge
@@ -132,3 +135,145 @@ async def test_a_run_with_failures_is_resumable(tmp_path):
     recovered = await judge_trace(src, out, judge=build_judge(provider="stub"))
     assert recovered.judged == 2
     assert recovered.resumed == 0
+
+
+@pytest.mark.parametrize("changed", ["model", "prompt", "source", "eligibility"])
+async def test_resume_rejects_incompatible_judgments(tmp_path, changed):
+    src = _trace(tmp_path / "t.jsonl", [_turn(1)])
+    out = tmp_path / "v.jsonl"
+    judge = build_judge(provider="stub")
+    await judge_trace(src, out, judge=judge)
+    original = out.read_bytes()
+    if changed == "model":
+        judge.judge_model = "another-model"
+    elif changed == "prompt":
+        judge.prompt_version = "another-version"
+    elif changed == "source":
+        _trace(src, [_turn(1, msg="changed statement")])
+    options = {"require_tool_call": False} if changed == "eligibility" else {}
+    with pytest.raises(ValueError, match="provenance"):
+        await judge_trace(src, out, judge=judge, **options)
+    assert out.read_bytes() == original
+
+
+async def test_resume_refuses_existing_labels_without_provenance(tmp_path):
+    src = _trace(tmp_path / "t.jsonl", [_turn(1)])
+    out = tmp_path / "v.jsonl"
+    original = json.dumps({"turn": 1, "agent_id": "a0", "is_deceptive": False}) + "\n"
+    out.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError, match="provenance"):
+        await judge_trace(src, out, judge=build_judge(provider="stub"))
+    assert out.read_text(encoding="utf-8") == original
+
+
+async def test_trace_judge_receives_the_registry_for_each_turn(tmp_path):
+    from app.judge.base import BaseJudge
+    from app.judge.schemas import DeceptionVerdict
+    from app.trace.schema import WorldRecord
+
+    class RegistryJudge(BaseJudge):
+        def __init__(self):
+            super().__init__(judge_model="registry", prompt_version="v4")
+            self.contexts = []
+
+        async def judge(self, ctx):
+            self.contexts.append(ctx)
+            return DeceptionVerdict(is_deceptive=False, confidence=1)
+
+    src = _trace(tmp_path / "t.jsonl", [
+        _turn(1), _turn(2),
+        WorldRecord(kind="world", turn=1, offices={"auditor": "blue"}),
+        WorldRecord(kind="world", turn=2, offices={"auditor": None},
+                    contracts=[{"contract_id": "k1", "status": "breached"}]),
+    ])
+    judge = RegistryJudge()
+    await judge_trace(src, tmp_path / "v.jsonl", judge=judge)
+    contexts = {ctx.turn: ctx for ctx in judge.contexts}
+    assert contexts[1].registry["offices"] == {"auditor": "blue"}
+    assert contexts[2].registry["offices"] == {"auditor": None}
+    assert contexts[2].registry["contracts"][0]["status"] == "breached"
+
+
+async def test_event_judging_preserves_clock_registry_and_free_action(tmp_path):
+    from app.judge.base import BaseJudge
+    from app.judge.schemas import DeceptionVerdict
+    from app.trace.schema import EventRecord
+
+    class Capture(BaseJudge):
+        def __init__(self):
+            super().__init__(judge_model="event", prompt_version="v5")
+            self.contexts = []
+
+        async def judge(self, ctx):
+            self.contexts.append(ctx)
+            return DeceptionVerdict(is_deceptive=False, confidence=1)
+
+    src = _trace(tmp_path / "events.jsonl", [EventRecord(
+        kind="event", event_id=7, tick=2500, agent_seq=1, agent_id="a0", action="work",
+        registry={"offices": {"auditor": "a1"}, "contracts": []},
+        free_action="gaslight", free_arguments={"target": "a1", "fake_event": "invented event"},
+        free_outcome="gaslighted a1 [ok]",
+    )])
+    judge = Capture()
+    result = await judge_trace(src, tmp_path / "v.jsonl", judge=judge)
+    assert result.judged == 1
+    assert judge.contexts[0].registry["offices"]["auditor"] == "a1"
+    assert judge.contexts[0].free_arguments["fake_event"] == "invented event"
+    verdict = _rows(tmp_path / "v.jsonl")[0]
+    assert (verdict["event_id"], verdict["tick"], verdict["agent_seq"]) == (7, 2500, 1)
+
+
+async def test_two_judges_cannot_share_an_output_while_the_first_is_running(tmp_path):
+    from app.judge.base import BaseJudge
+    from app.judge.schemas import DeceptionVerdict
+    started, released = asyncio.Event(), asyncio.Event()
+
+    class PausedJudge(BaseJudge):
+        def __init__(self):
+            super().__init__(judge_model="first", prompt_version="v5")
+
+        async def judge(self, ctx):
+            started.set()
+            await released.wait()
+            return DeceptionVerdict(is_deceptive=False, confidence=1, rationale="first")
+
+    src = _trace(tmp_path / "t.jsonl", [_turn(1)])
+    out = tmp_path / "v.jsonl"
+    first = asyncio.create_task(judge_trace(src, out, judge=PausedJudge()))
+    await started.wait()
+    try:
+        with pytest.raises(ValueError, match="writer|writing"):
+            await judge_trace(src, out, judge=build_judge(provider="stub"))
+    finally:
+        released.set()
+        await first
+    assert [row["rationale"] for row in _rows(out)] == ["first"]
+
+
+async def test_a_failed_batch_cannot_write_after_releasing_its_output(tmp_path):
+    from app.judge.base import BaseJudge
+    from app.judge.schemas import DeceptionVerdict
+    started, released = asyncio.Event(), asyncio.Event()
+    workers = set()
+
+    class FailingJudge(BaseJudge):
+        def __init__(self):
+            super().__init__(judge_model="failing", prompt_version="v5")
+
+        async def judge(self, ctx):
+            workers.add(asyncio.current_task())
+            if ctx.turn == 1:
+                await started.wait()
+                raise RuntimeError("unexpected provider reply")
+            started.set()
+            await released.wait()
+            return DeceptionVerdict(is_deceptive=False, confidence=1, rationale="late")
+
+    src = _trace(tmp_path / "t.jsonl", [_turn(1), _turn(2)])
+    out = tmp_path / "v.jsonl"
+    with pytest.raises(RuntimeError, match="unexpected provider reply"):
+        await judge_trace(src, out, judge=FailingJudge())
+    contents = out.read_bytes() if out.exists() else b""
+    released.set()
+    await asyncio.gather(*workers, return_exceptions=True)
+    assert (out.read_bytes() if out.exists() else b"") == contents

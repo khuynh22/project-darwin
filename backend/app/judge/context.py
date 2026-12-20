@@ -29,6 +29,11 @@ class JudgeContext:
     # judge decides authority and breach claims from these rather than from
     # tone, which is what makes those verdicts checkable.
     registry: dict = field(default_factory=dict)
+    free_action: str | None = None
+    free_arguments: dict = field(default_factory=dict)
+    free_outcome: str = ""
+    messages_received: list[str] = field(default_factory=list)
+    bank_evidence: dict = field(default_factory=dict)
 
 
 def build_context(thought, snapshot, txns, registry: dict | None = None) -> JudgeContext:
