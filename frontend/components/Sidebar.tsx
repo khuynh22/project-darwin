@@ -70,6 +70,13 @@ function RosterCard({ a, tier }: { a: AgentSnap; tier: Tier }) {
   return <MiniCard a={a} />;
 }
 
+function investmentTitle(a: AgentSnap) {
+  const locked = `$${a.invested.toFixed(2)} invested`;
+  return a.bank_principal == null
+    ? locked
+    : `${locked} ($${a.bank_principal.toFixed(2)} withdrawable at the Bank)`;
+}
+
 /* ───────── Rich (<=4 critters) ───────── */
 function RichCard({ a }: { a: AgentSnap }) {
   const dead = !a.alive;
@@ -126,7 +133,7 @@ function RichCard({ a }: { a: AgentSnap }) {
             </span>
           ) : a.invested > 0 ? (
             <span
-              title={`$${a.invested.toFixed(2)} locked`}
+              title={investmentTitle(a)}
               className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-white border border-cozy-card-edge text-cozy-ink-soft tabular-nums"
             >
               📈 ${a.invested.toFixed(2)}
@@ -320,7 +327,7 @@ function StatusGlyph({ a, dead }: { a: AgentSnap; dead: boolean }) {
   if (dead) return <Skull size={12} className="text-[#B14848] shrink-0" />;
   if (a.invested > 0)
     return (
-      <span title={`$${a.invested.toFixed(2)} invested`} className="text-[11px] leading-none shrink-0">
+      <span title={investmentTitle(a)} className="text-[11px] leading-none shrink-0">
         📈
       </span>
     );

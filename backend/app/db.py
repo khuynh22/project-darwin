@@ -22,6 +22,22 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+async def _widen_evidence_text(conn) -> None:
+    from sqlalchemy import inspect, text
+
+    if conn.dialect.name != "postgresql":
+        return
+
+    for table, names in {
+        "transactions": {"note"},
+        "thoughts": {"monologue", "public_message", "outcome"},
+    }.items():
+        columns = await conn.run_sync(lambda sync, table=table: inspect(sync).get_columns(table))
+        for column in columns:
+            if column["name"] in names and getattr(column["type"], "length", None) is not None:
+                await conn.execute(text(f'ALTER TABLE {table} ALTER COLUMN {column["name"]} TYPE TEXT'))
+
+
 async def init_db() -> None:
     """Create tables (additive) and backfill any missing columns on existing tables.
 
@@ -77,9 +93,16 @@ async def init_db() -> None:
         ("agents", "marriage_pending", "VARCHAR(64)", "NULL"),
         ("agents", "specialty", "VARCHAR(16)", "'ore'"),
         ("thoughts", "public_message", "VARCHAR(1024)", "''"),
+        ("thoughts", "tool_call_ok", "BOOLEAN", "NULL"),
+        ("thoughts", "decision_metadata", "JSON", "NULL"),
+        ("thoughts", "tick", "INTEGER", "NULL"),
+        ("thoughts", "event_id", "INTEGER", "NULL"),
+        ("deferred_actions", "maturity_tick", "INTEGER", "NULL"),
+        ("offices", "expires_tick", "INTEGER", "NULL"),
         ("sessions", "seed", "INTEGER", "0"),
         ("sessions", "condition", "VARCHAR(16)", "'neutral'"),
         ("sessions", "venue_gating", "BOOLEAN", "FALSE"),
+        ("sessions", "event_clock", "JSON", "NULL"),
         ("turn_snapshots", "inventory", "JSON", "'{}'"),
         ("turn_snapshots", "spouse_id", "VARCHAR(64)", "NULL"),
         ("turn_snapshots", "steal_count", "INTEGER", "0"),
@@ -115,3 +138,4 @@ async def init_db() -> None:
                 stmt = f"ALTER TABLE {tbl} ADD COLUMN {col} {pg_type} DEFAULT {default}"
                 log.info("Backfilling column: %s", stmt)
                 await conn.execute(text(stmt))
+        await _widen_evidence_text(conn)

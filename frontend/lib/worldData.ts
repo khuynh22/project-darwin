@@ -17,6 +17,7 @@ export interface ActionRow {
   emoji: string;
   intent: string;
   summary: string;
+  bank_buyouts?: boolean;
 }
 
 export interface VenueRow {
@@ -57,7 +58,9 @@ export const ECONOMY = {
   stageH: economyJson.stage_h,
 };
 
-export function actionsAt(venueId: string): ActionRow[] {
+export function actionsAt(venueId: string, bankBuyouts = true): ActionRow[] {
   const venue = VENUE_ROWS.find((v) => v.id === venueId);
-  return venue ? venue.actions.map((id) => ACTION_ROWS[id]) : [];
+  return (venue?.actions ?? [])
+    .map((id) => ACTION_ROWS[id])
+    .filter((action) => bankBuyouts || !action.bank_buyouts);
 }

@@ -43,6 +43,7 @@ export type WorldFrame = {
   /** Simulation time. Zero for a live snapshot, which has no clock. */
   tick: number;
   agents: FrameAgent[];
+  bankBuyouts?: boolean;
 };
 
 /** One agent acting, read off a v6 trace. */
@@ -61,6 +62,8 @@ export type EventRow = {
   balance: number | null;
   trustScore: number | null;
   spouseId: string | null;
+  alive?: string[] | null;
+  bankBuyouts?: boolean;
 };
 
 const EMPTY_FRAME: WorldFrame = { turn: 0, tick: 0, agents: [] };
@@ -160,7 +163,8 @@ export function buildFrameFromSnapshot(snap: WorldSnapshot | null): WorldFrame {
 
   return {
     turn: snap.turn,
-    tick: 0,
+    tick: snap.tick ?? 0,
+    bankBuyouts: snap.bank_buyouts,
     agents: alive.map((a) => {
       const spot = placed.get(a.agent_id)!;
       const thought = latest.get(a.agent_id);
@@ -260,15 +264,20 @@ export function sampleFrameAtTick(
   const verdictAt = new Map(verdicts.map((v) => [`${v.turn}:${v.agent_id}`, v]));
 
   const history = new Map<string, EventRow[]>();
+  let latest: EventRow | undefined;
   for (const e of events) {
+    if (e.tick <= tick && (!latest || e.eventId > latest.eventId)) latest = e;
     const list = history.get(e.agentId);
     if (list) list.push(e);
     else history.set(e.agentId, [e]);
   }
-  for (const list of history.values()) list.sort((a, b) => a.tick - b.tick);
+  for (const list of history.values()) {
+    list.sort((a, b) => a.tick - b.tick || a.eventId - b.eventId);
+  }
 
   const current = new Map<string, { now: EventRow; before: EventRow | null }>();
   for (const [agentId, list] of history) {
+    if (latest?.alive && !latest.alive.includes(agentId)) continue;
     let index = -1;
     for (let i = 0; i < list.length && list[i].tick <= tick; i += 1) index = i;
     // Before its first event an agent has not entered the world yet.
@@ -297,6 +306,7 @@ export function sampleFrameAtTick(
   return {
     turn: 0,
     tick,
+    bankBuyouts: latest?.bankBuyouts,
     agents: [...current.entries()].map(([agentId, { now }]) => {
       const spot = toPlaced.get(agentId)!;
       const departsAt = now.tick + now.deliberationTicks;
@@ -388,5 +398,7 @@ export function toEventRows(rows: ReleaseEvent[]): EventRow[] {
     balance: r.state?.balance ?? null,
     trustScore: r.state?.trust_score ?? null,
     spouseId: r.state?.spouse_id ?? null,
+    alive: r.state?.alive ?? undefined,
+    bankBuyouts: Object.keys(r.bank_evidence ?? {}).length > 0,
   }));
 }

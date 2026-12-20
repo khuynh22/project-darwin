@@ -75,7 +75,7 @@ export default function PublicLog({ snapshot }: PublicLogProps) {
                 )}
               </div>
               <div className="font-mono text-[10px] text-cozy-ink-faint flex-shrink-0">
-                T{String(row.turn).padStart(2, '0')}
+                {row.event_id == null ? 'T' : 'E'}{String(row.event_id ?? row.turn).padStart(2, '0')}
               </div>
             </div>
           );

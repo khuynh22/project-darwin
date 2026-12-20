@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from app.trace.schema import RunManifest, TurnRecord, WorldRecord, parse_record
+from app.trace.schema import EventRecord, RunManifest, TurnRecord, WorldRecord, parse_record
 
 MAX_ERRORS = 50
 
@@ -42,6 +42,7 @@ class ValidationReport:
 def validate_trace(path: Path) -> ValidationReport:
     report = ValidationReport()
     manifest: RunManifest | None = None
+    last_event_id, last_tick = 0, 0
 
     with Path(path).open(encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
@@ -79,6 +80,13 @@ def validate_trace(path: Path) -> ValidationReport:
                 continue
 
             report.n_turns += 1
+            if isinstance(record, EventRecord):
+                if record.agent_id not in manifest.lifespans():
+                    report.fail(f"line {lineno}: event for unknown agent {record.agent_id!r}")
+                if record.event_id <= last_event_id or record.tick < last_tick or record.agent_seq < 1:
+                    report.fail(f"line {lineno}: invalid event order or sequence")
+                last_event_id, last_tick = record.event_id, record.tick
+                continue
             _check_turn(record, manifest, lineno, report)
 
     if manifest is None:

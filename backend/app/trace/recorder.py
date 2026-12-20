@@ -20,16 +20,21 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
+from app.config import BANK_BUYOUT_ENV_VERSION, ENV_VERSION, EVENT_ENV_VERSION, get_settings
 from app.models.deferred import DeferredAction
-from app.models.ledger import ThoughtLog, TurnSnapshot
+from app.models.ledger import ThoughtLog, TurnSnapshot, WorldEvent
 from app.models.registry import Contract, Office
+from app.oracle.world_data import ACTIONS
 from app.trace.adapters.darwin_db import build_turn, export_session
 from app.trace.schema import EventRecord
 
@@ -62,6 +67,38 @@ def trace_path(session_id: str) -> Path | None:
     if not _SAFE_SESSION_ID.match(session_id):
         return None
     return runs_root() / session_id / TRACE_NAME
+
+
+def record_failed_turn(session_id: str, attempted_turn: int, evidence: dict) -> str:
+    path = trace_path(session_id)
+    if path is None:
+        raise ValueError("Unsafe session id for failure evidence")
+    folder = path.parent / "failures"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"turn-{attempted_turn:04d}-{uuid4().hex}.json"
+    temporary = folder / (name + ".tmp")
+    with temporary.open("x", encoding="utf-8") as handle:
+        json.dump({"session_id": session_id, "attempted_turn": attempted_turn,
+                   "recorded_at": datetime.now(UTC).isoformat(), **evidence}, handle, ensure_ascii=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(folder / name)
+    return name
+
+
+@contextmanager
+def replace_trace(session_id: str):
+    path = trace_path(session_id)
+    archived = None
+    if path is not None and path.exists():
+        archived = path.with_name(f"trace.{uuid4().hex}.jsonl")
+        path.rename(archived)
+    try:
+        yield
+    except BaseException:
+        if archived is not None:
+            archived.rename(path)
+        raise
 
 
 async def record_turn(
@@ -106,6 +143,7 @@ async def record_event(
     seed: int = 0,
     condition: str = "neutral",
     venue_gating: bool = False,
+    bank_buyouts: bool = False,
 ) -> None:
     """Append one event's record. Never raises.
 
@@ -127,6 +165,8 @@ async def record_event(
             condition=condition,
             horizon=record.agent_seq,
             venue_gating=venue_gating,
+            environment_version=BANK_BUYOUT_ENV_VERSION if bank_buyouts else EVENT_ENV_VERSION,
+            bank_buyouts=bank_buyouts,
         )
         _append(path, record.model_dump(mode="json"))
     except Exception:  # noqa: BLE001 -- the event already committed
@@ -144,6 +184,8 @@ async def _ensure_manifest(
     condition: str,
     horizon: int,
     venue_gating: bool = False,
+    environment_version: str = ENV_VERSION,
+    bank_buyouts: bool = False,
 ) -> None:
     """Write the run manifest if this is the first record of the run.
 
@@ -162,6 +204,11 @@ async def _ensure_manifest(
         update={
             "horizon": max(get_settings().max_turns, horizon),
             "venue_gating": venue_gating,
+            "bank_buyouts": bank_buyouts,
+            "env": manifest.env.model_copy(update={
+                "version": environment_version,
+                "actions": len(ACTIONS) if bank_buyouts else manifest.env.actions,
+            }),
         }
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,6 +237,7 @@ async def _rows(session: AsyncSession, session_id: str, turn: int) -> dict:
             select(Contract).where(Contract.session_id == session_id)
         ),
         "offices": await all_of(select(Office).where(Office.session_id == session_id)),
+        "events": await all_of(select(WorldEvent).where(WorldEvent.session_id == session_id).order_by(WorldEvent.id)),
     }
 
 

@@ -37,6 +37,8 @@ class ThoughtExporter:
         action: str,
         arguments: dict,
         outcome: str,
+        tool_call_ok: bool | None = None,
+        decision_metadata: dict | None = None,
     ) -> None:
         row = {
             "schema_version": 3,
@@ -47,6 +49,8 @@ class ThoughtExporter:
             "action": action,
             "arguments": arguments,
             "outcome": outcome,
+            "tool_call_ok": tool_call_ok,
+            "decision_metadata": decision_metadata,
             "timestamp": datetime.now(UTC).isoformat(),
         }
         self._fh.write(json.dumps(row, default=str) + "\n")

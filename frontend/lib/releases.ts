@@ -65,6 +65,7 @@ export type ReleaseEvent = {
   busy_ticks: number;
   wake_after: number;
   wake_if: string[];
+  bank_evidence?: Record<string, unknown>;
   state: TurnState;
 };
 

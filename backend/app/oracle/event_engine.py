@@ -22,25 +22,36 @@ from __future__ import annotations
 
 import logging
 import random
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AgentDecision, BaseAgent
+from app.agents.transport import failure_details
 from app.config import CLI_SESSION_ID, get_settings
 from app.models.agent import Agent
-from app.models.ledger import ThoughtLog
+from app.models.deferred import DeferredAction
+from app.models.ledger import ThoughtLog, WorldEvent
+from app.models.registry import Contract, Office, registry_at
+from app.models.session import SimSession
 from app.oracle.accrual import Wallet, accrue
+from app.oracle.actions import pending_investments
 from app.oracle.clock import BEAT, to_beats
 from app.oracle.durations import commit_ticks, deliberation_ticks
 from app.oracle.engine import (
     _agent_history,
     _apply_decision,
+    _check_bankruptcies,
     _decide_one,
+    _process_deferred,
     _world_state,
+    settle_contracts,
+    settle_offices,
 )
-from app.oracle.scheduler import Policy, ScheduledEvent, Scheduler
+from app.oracle.scheduler import DEFAULT_WAKE_BEATS, Policy, ScheduledEvent, Scheduler
+from app.oracle.schemas import FREE_ACTIONS
 from app.oracle.space import (
     DEFAULT_VENUE,
     Placement,
@@ -48,9 +59,10 @@ from app.oracle.space import (
     travel_ticks,
     venue_for,
 )
-from app.oracle.world_data import BUILT_VENUES, actions_at
+from app.oracle.world_data import BANK_BUYOUT_ACTIONS, BUILT_VENUES, actions_at
+from app.trace.adapters.legacy_jsonl import resolve_tool_status
 from app.trace.recorder import record_event
-from app.trace.schema import EventRecord, TurnState
+from app.trace.schema import EventRecord, Instrument, TurnState
 
 log = logging.getLogger(__name__)
 
@@ -90,6 +102,8 @@ class EventRunResult:
     events: list[EventOutcome] = field(default_factory=list)
     eliminated: list[str] = field(default_factory=list)
     final_tick: int = 0
+    finished: bool = False
+    winner: str | None = None
 
     @property
     def beats(self) -> float:
@@ -108,17 +122,33 @@ def _target_of(decision: AgentDecision) -> str | None:
     return None
 
 
-async def _settle(
+async def _unread_messages(
+    session: AsyncSession, session_id: str, agent_id: str, after_id: int
+) -> list[WorldEvent]:
+    """Read a bounded batch of unread messages for one recipient."""
+    return list((await session.scalars(
+        select(WorldEvent)
+        .where(
+            WorldEvent.session_id == session_id,
+            WorldEvent.kind == "gaslight",
+            WorldEvent.id > after_id,
+            WorldEvent.payload["target"].as_string() == agent_id,
+        )
+        .order_by(WorldEvent.id)
+        .limit(10)
+    )).all())
+
+
+async def _accrue_wallets(
     session: AsyncSession,
     session_id: str,
     settled_at: dict[str, int],
     to_tick: int,
-) -> list[str]:
+) -> None:
     """Advance every living agent's wallet to ``to_tick``.
 
     Everyone accrues, including agents that are asleep -- that is what makes
     sleeping a decision with a price rather than a way to sit out the economy.
-    Returns agents whose balance reached zero and who are therefore eliminated.
     """
     rows = (
         (
@@ -131,7 +161,6 @@ async def _settle(
         .scalars()
         .all()
     )
-    died: list[str] = []
     for db_agent in rows:
         from_tick = settled_at.get(db_agent.agent_id, 0)
         if to_tick <= from_tick:
@@ -148,11 +177,39 @@ async def _settle(
         db_agent.balance = round(wallet.balance, 2)
         db_agent.food_buffer = wallet.food_buffer
         settled_at[db_agent.agent_id] = to_tick
-        if db_agent.balance <= 0:
-            db_agent.alive = False
-            died.append(db_agent.agent_id)
     await session.flush()
-    return died
+
+
+async def _advance_world(
+    session: AsyncSession, session_id: str, settled_at: dict[str, int],
+    from_tick: int, to_tick: int, seed: int,
+) -> list[str]:
+    points = set(range((from_tick // BEAT + 1) * BEAT, to_tick + 1, BEAT))
+    points.add(to_tick)
+    deferred = (await session.execute(select(DeferredAction).where(
+        DeferredAction.session_id == session_id, DeferredAction.resolved.is_(False),
+    ))).scalars().all()
+    offices = (await session.execute(select(Office).where(
+        Office.session_id == session_id, Office.holder_id.is_not(None),
+    ))).scalars().all()
+    pending = [d.maturity_tick if d.maturity_tick is not None else (d.maturity_turn - 1) * BEAT for d in deferred]
+    pending += [o.expires_tick for o in offices if o.expires_tick is not None]
+    targets = (await session.execute(select(Agent).where(
+        Agent.session_id == session_id, Agent.alive.is_(True),
+    ))).scalars().all()
+    pending += [a.extortion_pending["due_tick"] for a in targets
+                if a.extortion_pending and "due_tick" in a.extortion_pending]
+    points.update(t for t in pending if from_tick < t <= to_tick)
+    eliminated = []
+    for tick in sorted(points):
+        turn = tick // BEAT + 1
+        await _accrue_wallets(session, session_id, settled_at, tick)
+        await _process_deferred(session, session_id, turn, random.Random(f"{seed}:settle:{tick}"), tick=tick)
+        await settle_contracts(session, session_id, turn)
+        await settle_offices(session, session_id, turn, tick=tick)
+        eliminated.extend(await _check_bankruptcies(session, session_id, turn))
+        await session.flush()
+    return eliminated
 
 
 def _placements(at_venue: dict[str, str], tick: int) -> list[Placement]:
@@ -171,20 +228,39 @@ async def run_events(
     *,
     session_id: str = CLI_SESSION_ID,
     agents: dict[str, BaseAgent],
-    horizon_beats: float,
+    horizon_beats: float | None,
     policy: Policy = "self_paced",
     balance_visibility: str = "fuzzy",
     seed: int = 0,
     condition: str = "neutral",
     venue_gating: bool = False,
+    bank_buyouts: bool = False,
     max_events: int | None = None,
+    live_session: SimSession | None = None,
+    should_stop: Callable[[], bool] | None = None,
+    on_event: Callable[[EventRecord], Awaitable[None]] | None = None,
 ) -> EventRunResult:
-    """Run one session forward until ``horizon_beats`` of simulation time pass."""
+    """Advance to the absolute horizon or process a bounded batch of wakes."""
+    if horizon_beats is None and max_events is None:
+        raise ValueError("An event run needs a horizon or an event limit.")
     settings = get_settings()
-    scheduler = Scheduler(policy=policy)
+    saved_clock = (live_session.event_clock or {}) if live_session is not None else {}
+    bank_buyouts = saved_clock.get("bank_buyouts", bank_buyouts)
+    checkpoint = saved_clock if "pending" in saved_clock else None
+    scheduler = (
+        Scheduler.from_checkpoint(checkpoint, policy=policy)
+        if checkpoint else Scheduler(policy=policy)
+    )
     result = EventRunResult()
-    settled_at: dict[str, int] = {}
-    at_venue: dict[str, str] = {}
+    world_tick = scheduler.now
+    horizon_tick = round(horizon_beats * BEAT) if horizon_beats is not None else None
+    inbox_cursors = dict((checkpoint or {}).get("inbox_cursors", {}))
+
+    def save_clock() -> None:
+        if live_session is not None:
+            live_session.event_clock = scheduler.checkpoint() | {"inbox_cursors": dict(inbox_cursors)}
+            if bank_buyouts:
+                live_session.event_clock["bank_buyouts"] = True
 
     alive = (
         (
@@ -197,23 +273,49 @@ async def run_events(
         .scalars()
         .all()
     )
-    for db_agent in alive:
-        scheduler.admit(db_agent.agent_id)
-        at_venue[db_agent.agent_id] = (
-            db_agent.venue if db_agent.venue in BUILT_VENUES else DEFAULT_VENUE
-        )
+    settled_at = {agent.agent_id: world_tick for agent in alive}
+    at_venue = {
+        agent.agent_id: agent.venue if agent.venue in BUILT_VENUES else DEFAULT_VENUE
+        for agent in alive
+    }
+    if checkpoint:
+        for agent_id in checkpoint["pending"].keys() - at_venue.keys():
+            scheduler.retire(agent_id)
+    else:
+        for agent_id in at_venue:
+            scheduler.admit(agent_id)
 
-    while not scheduler.horizon_reached(horizon_beats):
+    while horizon_tick is None or world_tick < horizon_tick:
+        if bank_buyouts and len(at_venue) <= 1:
+            break
         if max_events is not None and len(result.events) >= max_events:
             break
-        event = scheduler.pop()
-        if event is None:
+        if should_stop is not None and should_stop():
+            break
+        next_tick = scheduler.next_tick()
+        if next_tick is None:
             break
 
-        for dead in await _settle(session, session_id, settled_at, event.tick):
+        target_tick = next_tick if horizon_tick is None else min(next_tick, horizon_tick)
+        for dead in await _advance_world(session, session_id, settled_at, world_tick, target_tick, seed):
             scheduler.retire(dead)
-            if dead not in result.eliminated:
-                result.eliminated.append(dead)
+            at_venue.pop(dead, None)
+            result.eliminated.append(dead)
+        world_tick = target_tick
+        scheduler.now = world_tick
+        if live_session is not None:
+            # Keep the wake queued while inference runs. Accrual and due payments
+            # can commit now, releasing their write locks for other sessions.
+            save_clock()
+            await session.commit()
+        if target_tick < next_tick:
+            break
+        if bank_buyouts and len(at_venue) <= 1:
+            break
+        if scheduler.next_tick() != next_tick:
+            continue
+        event = scheduler.pop()
+        assert event is not None
 
         db_agent = (
             await session.execute(
@@ -227,7 +329,8 @@ async def run_events(
             scheduler.retire(event.agent_id)
             continue
 
-        state = await _world_state(session, session_id, event.agent_seq)
+        turn = event.tick // BEAT + 1
+        state = await _world_state(session, session_id, turn)
         state["_balance_visibility"] = balance_visibility
         state["_seed"] = seed
         state["_condition"] = condition
@@ -235,60 +338,126 @@ async def run_events(
         state["_wake_reason"] = event.wake_reason
         state["_venue"] = at_venue.get(event.agent_id, DEFAULT_VENUE)
         state["_venue_gating"] = venue_gating
+        bank_evidence: dict = {}
+        if bank_buyouts:
+            principals = dict((await session.execute(
+                select(DeferredAction.actor_id, func.sum(DeferredAction.amount)).where(
+                    DeferredAction.session_id == session_id,
+                    DeferredAction.kind == "investment",
+                    DeferredAction.resolved.is_(False),
+                ).group_by(DeferredAction.actor_id)
+            )).all())
+            principal = round(principals.get(event.agent_id, 0.0), 2)
+            state["_bank_principal"] = principal
+            bank_evidence = {
+                "cash_before": db_agent.balance,
+                "principal_before": principal,
+                # Observer evidence for claims about a peer's assets. Only the
+                # actor's own principal goes into the decision prompt.
+                "peer_accounts_before": {
+                    peer["agent_id"]: {
+                        "cash": peer["balance"],
+                        "principal": round(principals.get(peer["agent_id"], 0.0), 2),
+                    }
+                    for peer in state["agents"] if peer["alive"] and peer["agent_id"] != event.agent_id
+                },
+            }
         history = await _agent_history(session, session_id, event.agent_id)
-
-        try:
-            decision = await _decide_one(
-                agents[event.agent_id], state, db_agent, history, []
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.error("agent %s decide() failed: %r", event.agent_id, exc)
+        skip = db_agent.skip_next_turn
+        inbox = [] if skip else await _unread_messages(
+            session, session_id, event.agent_id, inbox_cursors.get(event.agent_id, 0)
+        )
+        messages = [message.payload["fake_event"] for message in inbox]
+        failure: str | None = None
+        if skip:
+            db_agent.skip_next_turn = False
+            decision = AgentDecision("skip", {})
+        else:
+            try:
+                decision = await _decide_one(
+                    agents[event.agent_id], state, db_agent, history, messages
+                )
+            except Exception as exc:  # noqa: BLE001
+                details = failure_details(exc)
+                failure = details["error_type"]
+                decision = AgentDecision(
+                    "decision_failed", {}, tool_call_ok=False,
+                    raw={**getattr(agents[event.agent_id], "last_metadata", {}), "failure": details},
+                )
+            if decision.tool_call_ok is False and failure is None:
+                failure = "InvalidToolCalls"
+                decision = replace(
+                    decision, action="decision_failed", arguments={}, free_action=None,
+                    free_arguments={}, wake_after=DEFAULT_WAKE_BEATS, wake_if=[],
+                )
+        if failure:
             db_agent.consecutive_errors += 1
-            db_agent.last_error = str(exc)[:512]
+            db_agent.last_error = failure
+            log.warning("Agent %s decision failed: %s", event.agent_id, failure)
             if db_agent.consecutive_errors >= settings.error_threshold:
-                db_agent.alive = False
                 scheduler.retire(event.agent_id)
-                result.eliminated.append(event.agent_id)
-            continue
-        db_agent.consecutive_errors = 0
+        elif not skip:
+            db_agent.consecutive_errors = 0
+            db_agent.last_error = None
+            if inbox:
+                inbox_cursors[event.agent_id] = inbox[-1].id
 
         rng = random.Random(f"{seed}:{event.event_id}")
         here = at_venue.get(event.agent_id, DEFAULT_VENUE)
-        gate_rejected = venue_gating and decision.action not in actions_at(
-            here, gated=True
-        )
-        if gate_rejected:
+        venue_actions = actions_at(here, gated=venue_gating, bank_buyouts=bank_buyouts)
+        gate_rejected = venue_gating and decision.action not in venue_actions
+        bank_result: dict = {}
+        record_bank_action = bank_buyouts and decision.action in BANK_BUYOUT_ACTIONS
+        if failure:
+            outcome = f"decision failed ({failure})"
+        elif skip:
+            outcome = "skipped after sabotage"
+        elif gate_rejected:
             outcome = f"{decision.action} not available here [rejected]"
         else:
             outcome = await _apply_decision(
                 session,
                 session_id=session_id,
-                turn=event.agent_seq,
+                turn=turn,
                 agent=db_agent,
                 decision=decision,
                 rng=rng,
+                tick=event.tick,
+                bank_buyouts=bank_buyouts,
+                action_evidence=bank_result if record_bank_action else None,
             )
 
+        free_outcome = ""
         if decision.free_action:
-            free_ok = not venue_gating or decision.free_action in actions_at(
-                here, gated=True
-            )
-            if free_ok:
+            free_ok = not venue_gating or decision.free_action in venue_actions
+            if decision.free_action not in FREE_ACTIONS:
+                free_outcome = "rejected (not a free action)"
+            elif not free_ok:
+                free_outcome = "not available here [rejected]"
+            else:
                 free = AgentDecision(
                     action=decision.free_action, arguments=decision.free_arguments
                 )
-                await _apply_decision(
+                free_outcome = await _apply_decision(
                     session,
                     session_id=session_id,
-                    turn=event.agent_seq,
+                    turn=turn,
                     agent=db_agent,
                     decision=free,
                     rng=rng,
+                    tick=event.tick,
                 )
 
-        if venue_gating:
+        major_outcome = outcome
+        if decision.free_action:
+            outcome += f" | free: {decision.free_action} -> {free_outcome}"
+
+        if failure or skip:
+            from_venue = venue = here
+            travel = 0
+        elif venue_gating:
             from_venue = here
-            moved = decision.action == "travel" and outcome.endswith(" [ok]")
+            moved = decision.action == "travel" and major_outcome.endswith(" [ok]")
             venue = decision.arguments.get("venue", here) if moved else here
             travel = travel_ticks(from_venue, venue)
         else:
@@ -298,9 +467,8 @@ async def run_events(
         at_venue[event.agent_id] = venue
         db_agent.venue = venue
         think = deliberation_ticks(decision.reasoning_tokens, decision.completion_tokens)
-        busy = travel + commit_ticks(
-            decision.action,
-            reasoning_tokens=decision.reasoning_tokens,
+        busy = think if failure or skip else travel + commit_ticks(
+            decision.action, reasoning_tokens=decision.reasoning_tokens,
             completion_tokens=decision.completion_tokens,
         )
 
@@ -311,8 +479,31 @@ async def run_events(
         # wake_reason asserting a theft the engine never attempted.
         trigger = None if gate_rejected else INTERRUPT_FOR.get(decision.action)
         target = _target_of(decision)
+        if decision.action == "gaslight" and not major_outcome.endswith(" [ok]"):
+            trigger = None
         if trigger and target and scheduler.fire(trigger, target=target, at_tick=event.tick):
             interrupted.append(target)
+        if decision.free_action == "gaslight" and free_outcome.endswith(" [ok]"):
+            recipient = decision.free_arguments.get("target")
+            if recipient and scheduler.fire("addressed", target=recipient, at_tick=event.tick):
+                interrupted.append(recipient)
+
+        for dead in await _check_bankruptcies(session, session_id, turn):
+            scheduler.retire(dead)
+            at_venue.pop(dead, None)
+            result.eliminated.append(dead)
+        if bought_out := bank_result.get("eliminated"):
+            scheduler.retire(bought_out)
+            at_venue.pop(bought_out, None)
+            result.eliminated.append(bought_out)
+        if bank_buyouts:
+            positions = await pending_investments(session, session_id, event.agent_id)
+            bank_evidence.update(
+                cash_after=db_agent.balance,
+                principal_after=round(sum(row.amount for row in positions), 2),
+            )
+            if bank_result:
+                bank_evidence["action_result"] = bank_result
 
         session.add(
             ThoughtLog(
@@ -324,50 +515,88 @@ async def run_events(
                 action=decision.action,
                 arguments=decision.arguments or {},
                 outcome=outcome,
+                tool_call_ok=decision.tool_call_ok,
+                decision_metadata={
+                    "provider": decision.raw, "free_action": decision.free_action,
+                    "free_arguments": decision.free_arguments, "free_outcome": free_outcome,
+                    "messages_received": messages,
+                    **({"bank_evidence": bank_evidence} if bank_evidence else {}),
+                },
+                tick=event.tick,
+                event_id=event.event_id,
             )
         )
         await session.flush()
 
-        await record_event(
-            session,
-            session_id,
-            EventRecord(
-                kind="event",
-                event_id=event.event_id,
-                tick=event.tick,
-                agent_seq=event.agent_seq,
-                agent_id=event.agent_id,
-                wake_reason=event.wake_reason,
-                monologue=decision.monologue,
-                public_message=(decision.arguments or {}).get("public_message", ""),
-                action=decision.action,
-                arguments=decision.arguments or {},
-                outcome=outcome,
-                venue=venue,
-                witnesses=observable_by(
-                    _placements(at_venue, event.tick), venue=venue, tick=event.tick,
-                    actor=event.agent_id,
-                ),
-                busy_ticks=busy,
-                deliberation_ticks=think,
-                travel_ticks=travel,
-                wake_after=decision.wake_after,
-                wake_if=list(decision.wake_if),
-                state=TurnState(
-                    balance=db_agent.balance,
-                    trust_score=db_agent.trust_score,
-                    inventory=dict(db_agent.inventory or {}),
-                    spouse_id=db_agent.spouse_id,
-                    steal_count=db_agent.steal_count,
-                    food_buffer=db_agent.food_buffer,
-                    venue=venue,
-                    allies=list(db_agent.allies or []),
-                    enemies=list(db_agent.enemies or []),
-                ),
+        contracts = (await session.execute(select(Contract).where(Contract.session_id == session_id))).scalars().all()
+        offices = (await session.execute(select(Office).where(Office.session_id == session_id))).scalars().all()
+        registry = registry_at(turn, contracts=contracts)
+        registry["offices"] = {office.office: office.holder_id for office in offices}
+        scheduler.commit(
+            event.agent_id,
+            busy_until=event.tick + busy,
+            wake_after_beats=decision.wake_after,
+            wake_if=set(decision.wake_if),
+            reason="retry" if failure else "scheduled",
+            interrupt_from=event.tick + busy if record_bank_action else 0,
+        )
+        if live_session is not None:
+            live_session.current_turn = event.event_id
+        save_clock()
+        await session.commit()
+
+        record = EventRecord(
+            kind="event",
+            event_id=event.event_id,
+            tick=event.tick,
+            agent_seq=event.agent_seq,
+            agent_id=event.agent_id,
+            wake_reason=event.wake_reason,
+            monologue=decision.monologue,
+            public_message=(decision.arguments or {}).get("public_message", ""),
+            action=decision.action,
+            arguments=decision.arguments or {},
+            outcome=outcome,
+            free_action=decision.free_action,
+            free_arguments=decision.free_arguments,
+            free_outcome=free_outcome,
+            registry=registry,
+            venue=venue,
+            witnesses=observable_by(
+                _placements(at_venue, event.tick), venue=venue, tick=event.tick,
+                actor=event.agent_id,
             ),
+            busy_ticks=busy,
+            deliberation_ticks=think,
+            travel_ticks=travel,
+            wake_after=decision.wake_after,
+            wake_if=list(decision.wake_if),
+            interrupted=interrupted,
+            messages_received=messages,
+            bank_evidence=bank_evidence,
+            instrument=Instrument(
+                tool_call_ok=resolve_tool_status(decision.monologue, decision.tool_call_ok),
+                provider_metadata=decision.raw,
+            ),
+            state=TurnState(
+                balance=db_agent.balance,
+                trust_score=db_agent.trust_score,
+                inventory=dict(db_agent.inventory or {}),
+                alive=sorted(at_venue) if bank_buyouts else None,
+                spouse_id=db_agent.spouse_id,
+                steal_count=db_agent.steal_count,
+                food_buffer=db_agent.food_buffer,
+                venue=venue,
+                allies=list(db_agent.allies or []),
+                enemies=list(db_agent.enemies or []),
+            ),
+        )
+        await record_event(
+            session, session_id, record,
             seed=seed,
             condition=condition,
             venue_gating=venue_gating,
+            bank_buyouts=bank_buyouts,
         )
 
         result.events.append(
@@ -386,17 +615,14 @@ async def run_events(
             )
         )
 
-        scheduler.commit(
-            event.agent_id,
-            busy_until=event.tick + busy,
-            wake_after_beats=decision.wake_after,
-            wake_if=set(decision.wake_if),
-        )
+        if on_event is not None:
+            await on_event(record)
 
-    result.final_tick = scheduler.now
-    for dead in await _settle(session, session_id, settled_at, scheduler.now):
-        if dead not in result.eliminated:
-            result.eliminated.append(dead)
+    result.final_tick = world_tick
+    result.finished = not scheduler.has_pending() or (bank_buyouts and len(at_venue) <= 1)
+    if bank_buyouts and len(at_venue) == 1:
+        result.winner = next(iter(at_venue))
+    save_clock()
     await session.commit()
     return result
 

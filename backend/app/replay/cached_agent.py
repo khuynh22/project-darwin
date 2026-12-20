@@ -50,7 +50,7 @@ class CachedAgent(BaseAgent):
             model=self.model,
             prompt_version=self.prompt_version,
             system_prompt=render_system_prompt(
-                agent, condition=state.get("_condition", "neutral")
+                agent, condition=state.get("_condition", "neutral"), bank_buyouts="_bank_principal" in state,
             ),
             user_prompt=render_world_brief(state, agent.agent_id),
             tool_names=[],
@@ -68,6 +68,7 @@ class CachedAgent(BaseAgent):
                 free_action=recorded.get("free_action"),
                 free_arguments=dict(recorded.get("free_arguments") or {}),
                 raw=dict(recorded.get("raw") or {}),
+                tool_call_ok=recorded.get("tool_call_ok"),
             )
 
         if self.mode == "strict" or self.inner is None:
@@ -89,4 +90,5 @@ def _as_row(decision: AgentDecision) -> dict:
         "free_action": decision.free_action,
         "free_arguments": decision.free_arguments,
         "raw": decision.raw,
+        "tool_call_ok": decision.tool_call_ok,
     }

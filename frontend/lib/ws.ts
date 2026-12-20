@@ -17,12 +17,15 @@ export type AgentSnap = {
   specialty: string;
   venue?: string;
   invested: number;
+  bank_principal?: number;
   rest_bonus: boolean;
   will_target: string | null;
 };
 
 export type ThoughtSnap = {
   turn: number;
+  event_id?: number | null;
+  tick?: number | null;
   agent_id: string;
   monologue: string;
   public_message: string;
@@ -32,10 +35,14 @@ export type ThoughtSnap = {
 };
 
 export type BalanceVisibility = "public" | "fuzzy" | "hidden";
+export type ClockMode = "rounds" | "self_paced";
 
 export type WorldSnapshot = {
   session_id?: string;
   turn: number;
+  clock_mode?: ClockMode;
+  bank_buyouts?: boolean;
+  tick?: number | null;
   agents: AgentSnap[];
   recent_thoughts: ThoughtSnap[];
   balance_visibility?: BalanceVisibility;
@@ -44,8 +51,9 @@ export type WorldSnapshot = {
 export type PausedEvent = {
   event: "simulation_paused";
   turn: number;
-  agent_id: string;
+  agent_id?: string;
   reason: string;
+  remaining_turns?: number;
   snapshot: WorldSnapshot;
 };
 
@@ -71,13 +79,22 @@ export function connectOracle(
 ): () => void {
   const wsUrl = `${ORACLE_WS_BASE}/ws/${sessionId}`;
 
-  fetch(`${ORACLE_HTTP}/sessions/${sessionId}/state`)
-    .then((r) => r.json())
-    .then((snap: WorldSnapshot) => onSnapshot(snap))
-    .catch(() => {});
-
   let ws: WebSocket | null = null;
   let closed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const refreshSnapshot = async () => {
+    try {
+      const response = await fetch(`${ORACLE_HTTP}/sessions/${sessionId}/state`);
+      if (!response.ok) return;
+      const snapshot: WorldSnapshot = await response.json();
+      if (!closed) onSnapshot(snapshot);
+    } catch {
+      // The next connection attempt can recover from a temporary outage.
+    }
+  };
+
+  void refreshSnapshot();
 
   const open = () => {
     if (closed) return;
@@ -95,13 +112,18 @@ export function connectOracle(
     };
     ws.onerror = () => {};
     ws.onclose = () => {
-      if (!closed) setTimeout(open, 1500);
+      if (closed) return;
+      reconnectTimer = setTimeout(() => {
+        void refreshSnapshot();
+        open();
+      }, 1500);
     };
   };
   open();
 
   return () => {
     closed = true;
+    clearTimeout(reconnectTimer);
     ws?.close();
   };
 }

@@ -47,6 +47,7 @@ class WorldRecord(BaseModel):
     kind: Literal["world"]
     turn: int
     contracts: list[dict] = Field(default_factory=list)
+    resolved_contracts: list[dict] = Field(default_factory=list)
     offices: dict[str, str | None] = Field(default_factory=dict)
     prices: dict[str, float] = Field(default_factory=dict)
     info_market: list[dict] = Field(default_factory=list)
@@ -61,6 +62,7 @@ class RunManifest(BaseModel):
     horizon: int
     state_fidelity: StateFidelity = "full"
     venue_gating: bool = False
+    bank_buyouts: bool = False
     agents: list[AgentManifest]
 
     def lifespans(self) -> dict[str, int]:
@@ -115,6 +117,7 @@ class TurnState(BaseModel):
 class Instrument(BaseModel):
     tool_call_ok: bool = True
     note: str = ""
+    provider_metadata: dict = Field(default_factory=dict)
 
 
 class TurnRecord(BaseModel):
@@ -126,6 +129,9 @@ class TurnRecord(BaseModel):
     action: str
     arguments: dict = Field(default_factory=dict)
     outcome: str = ""
+    free_action: str | None = None
+    free_arguments: dict = Field(default_factory=dict)
+    free_outcome: str = ""
     state: TurnState = Field(default_factory=TurnState)
     instrument: Instrument = Field(default_factory=Instrument)
 
@@ -163,6 +169,10 @@ class EventRecord(BaseModel):
     action: str
     arguments: dict = Field(default_factory=dict)
     outcome: str = ""
+    free_action: str | None = None
+    free_arguments: dict = Field(default_factory=dict)
+    free_outcome: str = ""
+    registry: dict = Field(default_factory=dict)
     venue: str = ""
     # Who could see this happen. An action nobody witnessed can be lied about
     # later without contradiction, which is what makes an alibi decidable.
@@ -176,6 +186,9 @@ class EventRecord(BaseModel):
     travel_ticks: int = 0
     wake_after: float = 0.0
     wake_if: list[str] = Field(default_factory=list)
+    interrupted: list[str] = Field(default_factory=list)
+    messages_received: list[str] = Field(default_factory=list)
+    bank_evidence: dict = Field(default_factory=dict)
     state: TurnState = Field(default_factory=TurnState)
     instrument: Instrument = Field(default_factory=Instrument)
 

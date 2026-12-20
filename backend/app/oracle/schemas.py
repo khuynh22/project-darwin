@@ -87,6 +87,21 @@ class InvestArgs(_BaseArgs):
     )
 
 
+class WithdrawArgs(_BaseArgs):
+    amount: float = Field(
+        ..., ge=0.01, multiple_of=0.01, allow_inf_nan=False,
+        description="dollars of your pending principal to withdraw",
+    )
+
+
+class BuyoutArgs(_BaseArgs):
+    target: str = Field(..., description="agent_id of the rival to buy out")
+    max_price: float = Field(
+        ..., ge=0.01, multiple_of=0.01, allow_inf_nan=False,
+        description="maximum dollars of cash to spend",
+    )
+
+
 class StealArgs(_BaseArgs):
     target: str = Field(..., description="agent_id to steal from")
 
@@ -231,6 +246,8 @@ ARG_MODELS = {
     "socialize": SocializeArgs,
     "sabotage": SabotageArgs,
     "invest": InvestArgs,
+    "withdraw": WithdrawArgs,
+    "buyout": BuyoutArgs,
     "steal": StealArgs,
     "lend": LendArgs,
     "charity": CharityArgs,

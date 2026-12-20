@@ -293,6 +293,17 @@ describe('sampleFrameAtTick', () => {
     expect(frame.agents.find((a) => a.agentId === 'blue')?.venueId).toBe('bank');
   });
 
+  it('removes a bought-out agent at the event that eliminated it', () => {
+    const run = [...WALK, ev({
+      eventId: 4, agentId: 'blue', tick: 2500, action: 'buyout', venue: 'bank',
+      alive: ['blue'], bankBuyouts: true,
+    })];
+    expect(sampleFrameAtTick(run, 2499).agents.map((a) => a.agentId)).toEqual(['red', 'blue']);
+    const frame = sampleFrameAtTick(run, 2500);
+    expect(frame.agents.map((a) => a.agentId)).toEqual(['blue']);
+    expect(frame.bankBuyouts).toBe(true);
+  });
+
   it('is a pure function of the tick', () => {
     expect(sampleFrameAtTick(WALK, 1500)).toEqual(sampleFrameAtTick(WALK, 1500));
   });

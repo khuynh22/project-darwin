@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,12 +41,10 @@ class Settings(BaseSettings):
     # more than the default; raise this if those models time out.
     agent_timeout_seconds: int = 120
 
-    # Cap on completion tokens per model call (agents + judge). Left unset,
-    # OpenRouter reserves the model's full max (often 65536) as credit up front,
-    # which 402s low-balance keys and massively over-reserves cost. Agents and the
-    # judge each emit one short tool call, so a few thousand tokens is ample
-    # headroom even for reasoning models.
+    # OpenRouter can reserve credit against the requested cap before generation.
     max_output_tokens: int = 8192
+    tool_retry_max_output_tokens: int = Field(default=16384, gt=0)
+    medium_retry_models_by_session: dict[str, list[str]] = Field(default_factory=dict)
 
     # All models go through OpenRouter (OpenAI-compatible). Per-session BYOK key;
     # the setting below is only an operator/CLI fallback.
@@ -79,4 +78,7 @@ CLI_SESSION_ID = "cli"
 # into every response-cache key. **Bump this on any mechanic change** -- a
 # changed mechanic alters the world brief and therefore every prompt, so every
 # cached run recorded against the old value becomes unreplayable, by design.
-ENV_VERSION = "darwin-3.0"
+ENV_VERSION = "darwin-3.7"
+# Event runs have their own mechanics and can change independently of rounds.
+EVENT_ENV_VERSION = "darwin-3.8"
+BANK_BUYOUT_ENV_VERSION = "darwin-3.9"

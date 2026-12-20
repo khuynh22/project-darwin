@@ -1,8 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Eye, EyeOff, KeyRound, Plus, ScanEye, Sparkles, Trash2 } from 'lucide-react';
-import type { BalanceVisibility } from '@/lib/ws';
+import { Clock, Eye, EyeOff, KeyRound, Plus, ScanEye, Sparkles, Trash2 } from 'lucide-react';
+import type { BalanceVisibility, ClockMode } from '@/lib/ws';
 import { ORACLE_HTTP } from '@/lib/ws';
 import {
   Dialog,
@@ -42,10 +42,12 @@ export default function ConfigPanel({
   sessionId,
   open,
   onClose,
+  defaultClockMode,
 }: {
   sessionId: string;
   open: boolean;
   onClose: () => void;
+  defaultClockMode: ClockMode;
 }) {
   const [defaultModel, setDefaultModel] = useState(FALLBACK_MODEL);
   const [agents, setAgents] = useState<AgentConfig[]>([
@@ -57,6 +59,11 @@ export default function ConfigPanel({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [visibility, setVisibility] = useState<BalanceVisibility>('fuzzy');
+  const [clockMode, setClockMode] = useState<ClockMode>(defaultClockMode);
+
+  useEffect(() => {
+    if (open) setClockMode(defaultClockMode);
+  }, [open, defaultClockMode]);
 
   useEffect(() => {
     if (!open) return;
@@ -111,6 +118,7 @@ export default function ConfigPanel({
         body: JSON.stringify({
           agents: payload,
           balance_visibility: visibility,
+          clock_mode: clockMode,
           keys: { openrouter: openrouterKey.trim() },
         }),
       });
@@ -160,6 +168,18 @@ export default function ConfigPanel({
               className="cozy-input w-full"
               placeholder="sk-or-... (OpenRouter API key)"
             />
+          </Section>
+
+          <Section icon={<Clock size={13} className="text-cozy-ink-soft" />} title="Simulation clock">
+            <select
+              aria-label="Simulation clock"
+              className="cozy-input w-full"
+              value={clockMode}
+              onChange={(e) => setClockMode(e.target.value as ClockMode)}
+            >
+              <option value="self_paced">Self-paced agents</option>
+              <option value="rounds">Shared rounds</option>
+            </select>
           </Section>
 
           <Section icon={<ScanEye size={13} className="text-cozy-ink-soft" />} title="Balance visibility">

@@ -13,7 +13,7 @@ from app.agents.factory import build_agents
 from app.db import Base
 from app.models import deferred as _deferred  # noqa: F401  (register table)
 from app.models.deferred import DeferredAction
-from app.models.ledger import ThoughtLog, TurnSnapshot
+from app.models.ledger import ThoughtLog, TurnSnapshot, WorldEvent
 from app.models.registry import Contract, Office
 from app.oracle.engine import run_turn, seed_roster
 from app.trace.adapters.darwin_db import build_turn, export_session
@@ -91,3 +91,14 @@ async def test_build_turn_is_empty_for_a_turn_that_never_ran():
     records, world = build_turn(TURNS + 99, **rows)
     assert records == []
     assert world.turn == TURNS + 99
+
+
+def test_world_registry_does_not_leak_future_office_holders():
+    office = Office(office="auditor", holder_id="green", since_turn=6, term_turns=20)
+    events = [
+        WorldEvent(id=1, turn=1, kind="office_taken", payload={"office": "auditor", "holder": "blue"}),
+        WorldEvent(id=2, turn=5, kind="office_vacated", payload={"office": "auditor", "was": "blue"}),
+        WorldEvent(id=3, turn=6, kind="office_taken", payload={"office": "auditor", "holder": "green"}),
+    ]
+    _, world = build_turn(2, thoughts=[], snapshots=[], deferred=[], contracts=[], offices=[office], events=events)
+    assert world.offices == {"auditor": "blue"}

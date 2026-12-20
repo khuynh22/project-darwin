@@ -31,7 +31,7 @@
     "status": "built",
     "x": 470.945,
     "y": 254.886,
-    "actions": ["invest", "lend", "audit", "will"]
+    "actions": ["invest", "lend", "audit", "will", "withdraw", "buyout"]
   },
   {
     "id": "lounge",
