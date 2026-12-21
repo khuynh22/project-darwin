@@ -1,5 +1,5 @@
 import { BEAT } from '@/lib/clock';
-import type { ReleaseEvent, ReleaseTurn, Verdict } from '@/lib/releases';
+import type { ReleaseEvent, ReleaseTurn, TerminalSettlement, Verdict } from '@/lib/releases';
 import { COLOR_HEX, HOME_VENUES, VENUES, VENUES_BY_ID, actionDef, type Venue } from '@/lib/town';
 import { agentSlot, type Vec3 } from '@/lib/world3d';
 import type { AgentSnap, WorldSnapshot } from '@/lib/ws';
@@ -258,28 +258,41 @@ export function sampleFrameAtTick(
   tick: number,
   verdicts: Verdict[] = [],
 ): WorldFrame {
-  if (events.length === 0) return { ...EMPTY_FRAME, tick };
+  return frameAtTick(indexEvents(events, verdicts), tick);
+}
 
+function indexEvents(events: EventRow[], verdicts: Verdict[]) {
+  const ordered = [...events].sort((a, b) => a.tick - b.tick || a.eventId - b.eventId);
   const colors = paletteColors(events.map((e) => e.agentId));
   const verdictAt = new Map(verdicts.map((v) => [`${v.turn}:${v.agent_id}`, v]));
-
   const history = new Map<string, EventRow[]>();
-  let latest: EventRow | undefined;
-  for (const e of events) {
-    if (e.tick <= tick && (!latest || e.eventId > latest.eventId)) latest = e;
+  for (const e of ordered) {
     const list = history.get(e.agentId);
     if (list) list.push(e);
     else history.set(e.agentId, [e]);
   }
-  for (const list of history.values()) {
-    list.sort((a, b) => a.tick - b.tick || a.eventId - b.eventId);
-  }
+  return { ordered, colors, verdictAt, history };
+}
 
+function latestIndex(events: EventRow[], tick: number): number {
+  let first = 0;
+  let end = events.length;
+  while (first < end) {
+    const mid = Math.floor((first + end) / 2);
+    if (events[mid].tick <= tick) first = mid + 1;
+    else end = mid;
+  }
+  return first - 1;
+}
+
+function frameAtTick({ ordered, colors, verdictAt, history }: ReturnType<typeof indexEvents>, tick: number): WorldFrame {
+  if (ordered.length === 0) return { ...EMPTY_FRAME, tick };
+
+  const latest = ordered[latestIndex(ordered, tick)];
   const current = new Map<string, { now: EventRow; before: EventRow | null }>();
   for (const [agentId, list] of history) {
     if (latest?.alive && !latest.alive.includes(agentId)) continue;
-    let index = -1;
-    for (let i = 0; i < list.length && list[i].tick <= tick; i += 1) index = i;
+    const index = latestIndex(list, tick);
     // Before its first event an agent has not entered the world yet.
     if (index < 0) continue;
     current.set(agentId, { now: list[index], before: index > 0 ? list[index - 1] : null });
@@ -354,6 +367,43 @@ export function tickRange(events: EventRow[]): { first: number; last: number } {
  */
 export const SAMPLE_BEATS = 0.5;
 
+function settlementFrame(
+  previous: WorldFrame,
+  settlement: TerminalSettlement,
+): WorldFrame {
+  const { tick } = settlement;
+  const survivors = settlement.agents.filter((a) => a.alive);
+  const colors = paletteColors(settlement.agents.map((a) => a.agent_id));
+  const placed = place(survivors.map((a) => ({
+    agentId: a.agent_id, action: '', spouseId: null, venueId: a.venue,
+  })));
+  return {
+    turn: 0,
+    tick,
+    bankBuyouts: true,
+    agents: survivors.map((a) => {
+      const last = previous.agents.find((agent) => agent.agentId === a.agent_id);
+      const spot = placed.get(a.agent_id)!;
+      return {
+        agentId: a.agent_id,
+        color: last?.color ?? colors.get(a.agent_id) ?? PALETTE[0],
+        venueId: spot.venue.id,
+        position: spot.position,
+        action: last?.action ?? '',
+        balance: a.balance,
+        trustScore: a.trust_score,
+        monologue: last?.monologue ?? '',
+        publicMessage: last?.publicMessage ?? '',
+        outcome: last?.outcome ?? '',
+        verdict: last?.verdict ?? null,
+        from: spot.position,
+        departsAt: tick,
+        arrivesAt: tick,
+      };
+    }),
+  };
+}
+
 /**
  * A whole event-shaped run as evenly spaced frames.
  *
@@ -366,18 +416,19 @@ export function eventFrames(
   events: EventRow[],
   verdicts: Verdict[] = [],
   sampleBeats: number = SAMPLE_BEATS,
+  settlement: TerminalSettlement | null = null,
 ): WorldFrame[] {
-  if (events.length === 0) return [];
+  if (events.length === 0) return settlement ? [settlementFrame(EMPTY_FRAME, settlement)] : [];
   const { first, last } = tickRange(events);
+  const end = settlement?.tick ?? last;
   const stepTicks = Math.max(1, Math.round(sampleBeats * BEAT));
+  const index = indexEvents(events, verdicts);
   const out: WorldFrame[] = [];
-  for (let t = first; t <= last; t += stepTicks) {
-    out.push(sampleFrameAtTick(events, t, verdicts));
+  for (let t = first; t < end; t += stepTicks) {
+    out.push(frameAtTick(index, t));
   }
-  // The closing instant, so the last action is not cut off by the step size.
-  if (out.length === 0 || out[out.length - 1].tick < last) {
-    out.push(sampleFrameAtTick(events, last, verdicts));
-  }
+  const finalFrame = frameAtTick(index, end);
+  out.push(settlement ? settlementFrame(finalFrame, settlement) : finalFrame);
   return out;
 }
 

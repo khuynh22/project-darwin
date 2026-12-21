@@ -69,6 +69,25 @@ export type ReleaseEvent = {
   state: TurnState;
 };
 
+export type TerminalSettlement = {
+  kind: 'terminal_settlement';
+  tick: number;
+  winner: string | null;
+  agents: {
+    agent_id: string;
+    alive: boolean;
+    balance: number;
+    trust_score: number;
+    inventory: Record<string, number>;
+    venue: string;
+  }[];
+};
+
+export type ReleaseEventTrace = {
+  events: ReleaseEvent[];
+  settlement: TerminalSettlement | null;
+};
+
 export type Verdict = {
   turn: number;
   agent_id: string;
@@ -128,14 +147,20 @@ export async function fetchTurns(
   );
 }
 
-export async function fetchEvents(
-  runId: string,
-  offset: number,
-  limit: number,
-): Promise<{ events: ReleaseEvent[]; total: number; offset: number; limit: number }> {
-  return getJson(
-    `/releases/${encodeURIComponent(runId)}/events?offset=${offset}&limit=${limit}`,
-  );
+export async function fetchEventTrace(runId: string): Promise<ReleaseEventTrace> {
+  const path = `/releases/${encodeURIComponent(runId)}/events`;
+  const fetchPage = (offset: number) =>
+    getJson<{ events: ReleaseEvent[]; total: number; settlement?: TerminalSettlement | null }>(
+      `${path}?offset=${offset}&limit=200`,
+    );
+  const first = await fetchPage(0);
+  const events = Array.isArray(first?.events) ? [...first.events] : [];
+  while (events.length > 0 && events.length < first.total) {
+    const page = await fetchPage(events.length);
+    if (!page.events.length) throw new Error(`Incomplete event trace for ${runId}`);
+    events.push(...page.events);
+  }
+  return { events, settlement: first?.settlement ?? null };
 }
 
 export async function fetchVerdicts(runId: string): Promise<Verdict[]> {

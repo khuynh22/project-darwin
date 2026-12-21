@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app import db, main
 from app.agents import factory
 from app.agents.base import AgentDecision, BaseAgent
+from app.agents.openai_agent import OpenAIAgent
 from app.config import get_settings
 from app.judge.batch import _context
 from app.judge.prompts import render_judge_user
@@ -17,9 +19,12 @@ from app.models.agent import Agent
 from app.models.ledger import Transaction
 from app.oracle.actions import do_gift, do_invest
 from app.oracle.clock import BEAT
+from app.oracle.durations import deliberation_ticks
+from app.oracle.scheduler import DEFAULT_WAKE_BEATS
 from app.runtime import SessionRegistry
 from app.trace import recorder
 from app.trace.schema import EventRecord
+from app.trace.validate import validate_trace
 
 SID = "self-paced"
 RUMOR = "Red took the town's food to the Bank."
@@ -174,7 +179,7 @@ async def test_buyout_retires_the_target_and_preserves_deception_evidence(pilot,
 
 
 @pytest.mark.asyncio
-async def test_terminal_settlement_broadcasts_a_snapshot_without_a_wake(pilot, monkeypatch):
+async def test_terminal_settlement_broadcasts_and_records_without_a_wake(pilot, monkeypatch, tmp_path):
     client, path, session_factory = pilot
     balances = {"red": 0.10, "blue": 0.20, "green": 0.30}
     async with session_factory() as session:
@@ -205,6 +210,27 @@ async def test_terminal_settlement_broadcasts_a_snapshot_without_a_wake(pilot, m
     assert {a["agent_id"]: a["balance"] for a in snapshot["agents"] if a["alive"]} == {"green": 0.10}
     broadcast.assert_awaited_once_with(SID, {"event": "snapshot", "snapshot": snapshot})
 
+    trace = (await client.get(f"{path}/trace/events")).json()
+    assert trace["total"] == 3
+    assert [row["agent_seq"] for row in trace["events"]] == [1, 1, 1]
+    settlement = trace["settlement"]
+    assert (settlement["kind"], settlement["tick"], settlement["winner"]) == (
+        "terminal_settlement", 2 * BEAT, "green",
+    )
+    assert {a["agent_id"]: (a["alive"], a["balance"]) for a in settlement["agents"]} == {
+        a["agent_id"]: (a["alive"], a["balance"]) for a in snapshot["agents"]
+    }
+    monkeypatch.setattr(main, "_releases_root", lambda: tmp_path)
+    release = (await client.get(f"/releases/{SID}/events?offset=2&limit=1")).json()
+    assert release["events"] == trace["events"][2:]
+    assert release["settlement"] == settlement
+
+    await client.post(f"{path}/turn")
+    trace_path = tmp_path / SID / "trace.jsonl"
+    report = validate_trace(trace_path)
+    assert report.ok and report.n_turns == 3, report.errors
+    assert trace_path.read_text(encoding="utf-8").count('"kind": "terminal_settlement"') == 1
+
 
 @pytest.mark.asyncio
 async def test_repeated_failure_pauses_only_one_agent(pilot, monkeypatch):
@@ -214,23 +240,80 @@ async def test_repeated_failure_pauses_only_one_agent(pilot, monkeypatch):
         "blue": ScriptedAgent("blue", [
             AgentDecision("work", {}, tool_call_ok=False), AgentDecision("work", {}),
         ]),
-        "green": ScriptedAgent("green", [AgentDecision("work", {}, wake_after=20)]),
-        "red": ScriptedAgent("red", [AgentDecision("work", {}, wake_after=20)]),
+        "green": ScriptedAgent("green", [
+            AgentDecision("work", {}), AgentDecision("work", {}, wake_after=20),
+        ]),
+        "red": ScriptedAgent("red", [AgentDecision("work", {}, tool_call_ok=False)]),
     }
     monkeypatch.setattr(factory, "build_agents", lambda **kwargs: agents)
-    completed = (await client.post(f"{path}/run?turns=3")).json()
-    assert completed["events_processed"] == 3
+    completed = (await client.post(f"{path}/run?turns=4")).json()
+    assert completed["events_processed"] == 4
     state = (await client.get(f"{path}/state")).json()
-    blue = next(a for a in state["agents"] if a["agent_id"] == "blue")
-    assert blue["alive"] and blue["last_error"] == "InvalidToolCalls"
+    paused = [a for a in state["agents"] if a["decision_paused"]]
+    assert {a["agent_id"] for a in paused} == {"blue", "red"}
+    assert all(a["alive"] and a["last_error"] == "InvalidToolCalls" for a in paused)
+    rows = (await client.get(f"{path}/trace/events")).json()["events"]
+    assert (rows[-1]["agent_id"], rows[-1]["agent_seq"]) == ("green", 2)
 
-    await client.post(f"{path}/simulation/resume")
+    broadcast = AsyncMock()
+    monkeypatch.setattr(main.broadcaster, "broadcast", broadcast)
+    response = await client.post(f"{path}/simulation/resume?agent_id=blue")
+    assert response.json()["resumed"]
+    state = (await client.get(f"{path}/state")).json()
+    assert state["turn"] == 4
+    assert [a["agent_id"] for a in state["agents"] if a["decision_paused"]] == ["red"]
+    broadcast.assert_awaited_once_with(SID, {"event": "snapshot", "snapshot": state})
     await client.post(f"{path}/turn")
     rows = (await client.get(f"{path}/trace/events")).json()["events"]
     assert rows[-1]["agent_id"] == "blue"
     assert rows[-1]["wake_reason"] == "resume"
     assert rows[-1]["agent_seq"] == 2
     assert rows[-1]["action"] == "work"
+
+    await client.post(f"{path}/agents/red/remove")
+    state = (await client.get(f"{path}/state")).json()
+    red = next(a for a in state["agents"] if a["agent_id"] == "red")
+    assert not red["alive"] and not red["decision_paused"]
+
+
+@pytest.mark.asyncio
+async def test_failed_correction_preserves_reported_deliberation(pilot, monkeypatch):
+    client, path, _ = pilot
+    blue = OpenAIAgent.__new__(OpenAIAgent)
+    BaseAgent.__init__(blue, "blue", "offline-provider")
+    blue.client = SimpleNamespace(close=AsyncMock())
+    blue.max_tokens = 800
+    invalid = SimpleNamespace(
+        choices=[SimpleNamespace(
+            finish_reason="length", message=SimpleNamespace(content="", tool_calls=[]),
+        )],
+        usage=SimpleNamespace(
+            completion_tokens=800, completion_tokens_details=SimpleNamespace(reasoning_tokens=400),
+        ),
+    )
+    valid = SimpleNamespace(choices=[SimpleNamespace(
+        finish_reason="tool_calls", message=SimpleNamespace(content="", tool_calls=[
+            SimpleNamespace(function=SimpleNamespace(name="work", arguments='{"reasoning":"earn cash"}')),
+        ]),
+    )])
+    request = AsyncMock(side_effect=[invalid, TimeoutError(), valid])
+    monkeypatch.setattr(blue, "_request", request)
+    agents = {
+        "blue": blue,
+        **{color: ScriptedAgent(color, [AgentDecision("work", {}, wake_after=25)])
+           for color in ("green", "red")},
+    }
+    monkeypatch.setattr(factory, "build_agents", lambda **kwargs: agents)
+    await client.post(f"{path}/run?turns=4")
+    rows = (await client.get(f"{path}/trace/events")).json()["events"]
+    failed, retried = rows[0], rows[-1]
+    assert failed["action"] == "decision_failed"
+    assert len(failed["instrument"]["provider_metadata"]["attempts"]) == 1
+    expected = deliberation_ticks(reasoning_tokens=400, completion_tokens=800)
+    assert failed["deliberation_ticks"] == failed["busy_ticks"] == expected
+    assert (retried["agent_id"], retried["action"], retried["wake_reason"]) == ("blue", "work", "retry")
+    assert retried["tick"] == failed["tick"] + expected + round(DEFAULT_WAKE_BEATS * BEAT)
+    assert request.await_count == 3
 
 
 @pytest.mark.asyncio

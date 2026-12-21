@@ -36,7 +36,7 @@ from app.models.ledger import ThoughtLog, TurnSnapshot, WorldEvent
 from app.models.registry import Contract, Office
 from app.oracle.world_data import ACTIONS
 from app.trace.adapters.darwin_db import build_turn, export_session
-from app.trace.schema import EventRecord
+from app.trace.schema import EventRecord, TerminalSettlementRecord
 
 log = logging.getLogger(__name__)
 
@@ -138,20 +138,14 @@ async def record_turn(
 async def record_event(
     session: AsyncSession,
     session_id: str,
-    record: EventRecord,
+    record: EventRecord | TerminalSettlementRecord,
     *,
     seed: int = 0,
     condition: str = "neutral",
     venue_gating: bool = False,
     bank_buyouts: bool = False,
 ) -> None:
-    """Append one event's record. Never raises.
-
-    The event loop has no turns to batch by, so this appends per event rather
-    than per turn. Same two rules as ``record_turn``: the database has already
-    committed, and a write failure is logged rather than allowed to fail an
-    event that happened.
-    """
+    """Append a committed event or terminal settlement. Never raises."""
     try:
         path = trace_path(session_id)
         if path is None:
@@ -163,7 +157,7 @@ async def record_event(
             path,
             seed=seed,
             condition=condition,
-            horizon=record.agent_seq,
+            horizon=record.agent_seq if isinstance(record, EventRecord) else 0,
             venue_gating=venue_gating,
             environment_version=BANK_BUYOUT_ENV_VERSION if bank_buyouts else EVENT_ENV_VERSION,
             bank_buyouts=bank_buyouts,
@@ -171,7 +165,8 @@ async def record_event(
         _append(path, record.model_dump(mode="json"))
     except Exception:  # noqa: BLE001 -- the event already committed
         log.exception(
-            "trace not recorded for session %r event %s", session_id, record.event_id
+            "trace not recorded for session %r: %s at tick %s",
+            session_id, record.kind, record.tick,
         )
 
 

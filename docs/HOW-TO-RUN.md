@@ -8,7 +8,7 @@ Two things to know before you spend anything:
 1. **A run that was not recorded cannot be replayed.** Set `cache` in the experiment spec.
    The decisions are gone once the run ends; there is no way to add them afterwards.
 2. **A cache is bound to the environment version that produced it.** Rounds use `darwin-3.7`.
-   Self-paced runs use `darwin-3.8`, or `darwin-3.10` with Bank buyouts. A mechanic change
+   Self-paced runs use `darwin-3.11`, or `darwin-3.12` with Bank buyouts. A mechanic change
    bumps the version because it can change the world brief and the prompts.
 
 So: collect expensive data **immediately after a version tag**, never mid-phase.
@@ -19,6 +19,8 @@ Judge outputs include a `<output>.meta.json` sidecar binding the source hash, ju
 prompt, and eligibility settings. Keep it with the verdict file. Resume refuses missing
 or mismatched provenance; use a new output path for a different judge or older labels.
 The trace judge accepts both turn and event traces, retaining the event coordinates.
+If Bank settlement ends an event run between wakes, its terminal record supplies the
+final tick, winner, and balances for replay. The judge reads only the decision events.
 Database judging is restricted to legacy turn sessions; use the event trace for continuous runs.
 Reset and reconfigure archive the previous trace as `trace.<id>.jsonl` in the session's
 run directory before recording a replacement run.

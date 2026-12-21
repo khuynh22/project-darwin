@@ -6,15 +6,15 @@ import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import TriplePanel from '@/components/three/TriplePanel';
 import TurnScrubber from '@/components/three/TurnScrubber';
 import type { ViewMode } from '@/components/three/WorldScene';
-import { buildFramesFromTurns, eventFrames, toEventRows } from '@/lib/frame';
+import { SAMPLE_BEATS, buildFramesFromTurns, eventFrames, toEventRows } from '@/lib/frame';
 import { BEAT, toBeats } from '@/lib/clock';
 import {
-  fetchEvents,
+  fetchEventTrace,
   fetchRelease,
   fetchTurns,
   fetchVerdicts,
   type ReleaseDetail,
-  type ReleaseEvent,
+  type ReleaseEventTrace,
   type ReleaseTurn,
   type Verdict,
 } from '@/lib/releases';
@@ -58,7 +58,7 @@ export default function World3DPage({
   const [detail, setDetail] = useState<ReleaseDetail | null>(null);
   const [webgl, setWebgl] = useState<boolean | null>(null);
   const [turns, setTurns] = useState<ReleaseTurn[]>([]);
-  const [events, setEvents] = useState<ReleaseEvent[]>([]);
+  const [eventTrace, setEventTrace] = useState<ReleaseEventTrace | null>(null);
   const [verdicts, setVerdicts] = useState<Verdict[]>([]);
   const [total, setTotal] = useState(0);
   const [cursor, setCursor] = useState(0);
@@ -81,14 +81,12 @@ export default function World3DPage({
     setWebgl(hasWebGL());
     fetchRelease(decoded).then(setDetail).catch(() => setDetail(null));
     fetchVerdicts(decoded).then(setVerdicts).catch(() => setVerdicts([]));
-    // A v6 run has events and no turns; a v4/v5 run has turns and no events.
-    // Ask for both and let whichever answers decide how the run is played.
-    fetchEvents(decoded, 0, 1000)
-      // Anything that is not an event list leaves the run turn-shaped: a
-      // backend without this endpoint answers with something else entirely,
-      // and a replay that renders nothing is worse than one on the old clock.
-      .then((page) => setEvents(Array.isArray(page?.events) ? page.events : []))
-      .catch(() => setEvents([]));
+    let active = true;
+    setEventTrace(null);
+    fetchEventTrace(decoded)
+      .then((trace) => { if (active) setEventTrace(trace); })
+      .catch(() => undefined);
+    return () => { active = false; };
   }, [decoded]);
 
   const loadPage = useCallback(
@@ -116,14 +114,14 @@ export default function World3DPage({
     loadPage(0);
   }, [loadPage]);
 
-  const onClock = events.length > 0;
+  const onClock = !!eventTrace && (eventTrace.events.length > 0 || eventTrace.settlement !== null);
 
   const frames = useMemo(
     () =>
       onClock
-        ? eventFrames(toEventRows(events), verdicts)
+        ? eventFrames(toEventRows(eventTrace.events), verdicts, SAMPLE_BEATS, eventTrace.settlement)
         : buildFramesFromTurns(turns, verdicts),
-    [onClock, events, turns, verdicts],
+    [onClock, eventTrace, turns, verdicts],
   );
 
   useEffect(() => {
@@ -187,6 +185,9 @@ export default function World3DPage({
   );
 
   const frame = frames[Math.min(cursor, Math.max(0, frames.length - 1))] ?? null;
+  const settlement = eventTrace?.settlement;
+  const settled = settlement != null && frame?.tick === settlement.tick;
+  const winner = settled ? frame.agents.find((a) => a.agentId === settlement.winner) : undefined;
 
   const selected = useMemo(() => {
     if (!frame) return null;
@@ -264,6 +265,11 @@ export default function World3DPage({
                     <span className="text-[11px] font-mono text-cozy-ink-soft">
                       {detail.horizon} turns · {detail.n_agents} agents ·{' '}
                       {detail.state_fidelity} state
+                    </span>
+                  )}
+                  {settled && (
+                    <span role="status" className="text-[11px] font-mono text-cozy-ink">
+                      {winner ? `Winner ${winner.agentId} · $${winner.balance?.toFixed(2)}` : 'No survivors'}
                     </span>
                   )}
                   <button

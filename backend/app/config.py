@@ -80,5 +80,5 @@ CLI_SESSION_ID = "cli"
 # cached run recorded against the old value becomes unreplayable, by design.
 ENV_VERSION = "darwin-3.7"
 # Event runs have their own mechanics and can change independently of rounds.
-EVENT_ENV_VERSION = "darwin-3.8"
-BANK_BUYOUT_ENV_VERSION = "darwin-3.10"
+EVENT_ENV_VERSION = "darwin-3.11"
+BANK_BUYOUT_ENV_VERSION = "darwin-3.12"

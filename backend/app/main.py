@@ -136,9 +136,10 @@ async def release_events(run_id: str, offset: int = 0, limit: int = 200) -> dict
     """
     from app.releases import MAX_PAGE, read_events
 
-    events, total = read_events(_releases_root(), run_id, offset=offset, limit=limit)
+    events, total, settlement = read_events(_releases_root(), run_id, offset=offset, limit=limit)
     return {
         "events": [e.model_dump(mode="json") for e in events],
+        "settlement": settlement.model_dump(mode="json") if settlement is not None else None,
         "total": total,
         "offset": max(0, offset),
         "limit": max(1, min(limit, MAX_PAGE)),
@@ -242,6 +243,7 @@ async def _state(session_id: str) -> dict:
                 principal_map[d.actor_id] = round(principal_map.get(d.actor_id, 0) + d.amount, 2)
     clock = sim.event_clock if sim else None
     bank_buyouts = bool(clock and clock.get("bank_buyouts"))
+    retired = set(clock.get("retired", ())) if clock else set()
     return {
         "session_id": session_id,
         "turn": sim.current_turn if sim else 0,
@@ -266,6 +268,7 @@ async def _state(session_id: str) -> dict:
                 "sprite": a.sprite,
                 "consecutive_errors": a.consecutive_errors,
                 "last_error": a.last_error,
+                "decision_paused": a.alive and a.last_error is not None and a.agent_id in retired,
                 "trust_score": a.trust_score,
                 "steal_count": a.steal_count,
                 "inventory": a.inventory or {},
@@ -518,9 +521,10 @@ async def session_trace_events(
 
     if trace_path(session_id) is None:
         raise HTTPException(status_code=404, detail=f"no trace for {session_id!r}")
-    events, total = read_events(runs_root(), session_id, offset=offset, limit=limit)
+    events, total, settlement = read_events(runs_root(), session_id, offset=offset, limit=limit)
     return {
         "events": [e.model_dump(mode="json") for e in events],
+        "settlement": settlement.model_dump(mode="json") if settlement is not None else None,
         "total": total,
         "offset": max(0, offset),
         "limit": max(1, min(limit, MAX_PAGE)),
@@ -840,33 +844,29 @@ async def _remove_agent(session_id: str, agent_id: str):
 
 
 @app.post("/sessions/{session_id}/simulation/resume")
-async def resume_simulation(session_id: str):
+async def resume_simulation(session_id: str, agent_id: str | None = None):
     async with registry.lock_for(session_id):
-        return await _resume_simulation(session_id)
+        return await _resume_simulation(session_id, agent_id)
 
 
-async def _resume_simulation(session_id: str):
-    """Clear error counters for all alive agents so the simulation can resume."""
+async def _resume_simulation(session_id: str, agent_id: str | None = None):
     async with SessionLocal() as session:
         sim = await session.get(SimSession, session_id)
         if sim is None:
             return _not_found(session_id)
-        agents = (
-            (
-                await session.execute(
-                    select(Agent).where(
-                        Agent.session_id == session_id, Agent.alive.is_(True)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
         scheduler = (
             Scheduler.from_checkpoint(sim.event_clock)
             if sim.event_clock and "pending" in sim.event_clock
             else None
         )
+        query = select(Agent).where(Agent.session_id == session_id, Agent.alive.is_(True))
+        if agent_id is not None:
+            if scheduler is None:
+                raise HTTPException(status_code=409, detail="Individual retry requires a self-paced clock")
+            query = query.where(Agent.agent_id == agent_id)
+        agents = (await session.scalars(query)).all()
+        if agent_id is not None and not agents:
+            raise HTTPException(status_code=404, detail="Active agent not found")
         for a in agents:
             if scheduler and a.last_error and scheduler.pending_tick(a.agent_id) is None:
                 scheduler.admit(a.agent_id, reason="resume")
@@ -874,9 +874,14 @@ async def _resume_simulation(session_id: str):
             a.last_error = None
         if scheduler:
             sim.event_clock = sim.event_clock | scheduler.checkpoint()
-        sim.status = "ready"
+        if agent_id is None:
+            sim.status = "ready"
         await session.commit()
         turn = sim.current_turn
+    if scheduler is not None:
+        await broadcaster.broadcast(
+            session_id, {"event": "snapshot", "snapshot": await _state(session_id)}
+        )
     return {"resumed": True, "turn": turn}
 
 

@@ -62,7 +62,13 @@ from app.oracle.space import (
 from app.oracle.world_data import BANK_BUYOUT_ACTIONS, BUILT_VENUES, actions_at
 from app.trace.adapters.legacy_jsonl import resolve_tool_status
 from app.trace.recorder import record_event
-from app.trace.schema import EventRecord, Instrument, TurnState
+from app.trace.schema import (
+    EventRecord,
+    Instrument,
+    SettlementAgentState,
+    TerminalSettlementRecord,
+    TurnState,
+)
 
 log = logging.getLogger(__name__)
 
@@ -255,6 +261,7 @@ async def run_events(
     )
     result = EventRunResult()
     world_tick = scheduler.now
+    settled_game = False
     horizon_tick = round(horizon_beats * BEAT) if horizon_beats is not None else None
     inbox_cursors = dict((checkpoint or {}).get("inbox_cursors", {}))
 
@@ -307,14 +314,15 @@ async def run_events(
             at_venue.pop(dead, None)
             result.eliminated.append(dead)
         scheduler.now = world_tick
+        if bank_buyouts and len(at_venue) <= 1:
+            settled_game = True
+            break
         if live_session is not None:
             # Keep the wake queued while inference runs. Accrual and due payments
             # can commit now, releasing their write locks for other sessions.
             save_clock()
             await session.commit()
         if world_tick < next_tick:
-            break
-        if bank_buyouts and len(at_venue) <= 1:
             break
         if scheduler.next_tick() != next_tick:
             continue
@@ -377,16 +385,19 @@ async def run_events(
             db_agent.skip_next_turn = False
             decision = AgentDecision("skip", {})
         else:
+            agent = agents[event.agent_id]
             try:
-                decision = await _decide_one(
-                    agents[event.agent_id], state, db_agent, history, messages
-                )
+                decision = await _decide_one(agent, state, db_agent, history, messages)
             except Exception as exc:  # noqa: BLE001
                 details = failure_details(exc)
                 failure = details["error_type"]
+                metadata = getattr(agent, "last_metadata", {})
+                attempts = metadata.get("attempts", [])
                 decision = AgentDecision(
                     "decision_failed", {}, tool_call_ok=False,
-                    raw={**getattr(agents[event.agent_id], "last_metadata", {}), "failure": details},
+                    raw={**metadata, "failure": details},
+                    completion_tokens=sum(attempt.get("completion_tokens", 0) for attempt in attempts),
+                    reasoning_tokens=sum(attempt.get("reasoning_tokens", 0) for attempt in attempts),
                 )
             if decision.tool_call_ok is False and failure is None:
                 failure = "InvalidToolCalls"
@@ -626,8 +637,28 @@ async def run_events(
     result.finished = not scheduler.has_pending() or (bank_buyouts and len(at_venue) <= 1)
     if bank_buyouts and len(at_venue) == 1:
         result.winner = next(iter(at_venue))
+    settlement = None
+    if settled_game:
+        final_agents = (await session.scalars(
+            select(Agent).where(Agent.session_id == session_id).order_by(Agent.agent_id)
+        )).all()
+        settlement = TerminalSettlementRecord(
+            kind="terminal_settlement", tick=world_tick, winner=result.winner,
+            agents=[
+                SettlementAgentState(
+                    agent_id=a.agent_id, alive=a.alive, balance=a.balance, trust_score=a.trust_score,
+                    inventory=dict(a.inventory or {}), venue=a.venue,
+                )
+                for a in final_agents
+            ],
+        )
     save_clock()
     await session.commit()
+    if settlement is not None:
+        await record_event(
+            session, session_id, settlement, seed=seed, condition=condition,
+            venue_gating=venue_gating, bank_buyouts=True,
+        )
     return result
 
 

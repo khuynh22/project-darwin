@@ -11,6 +11,7 @@ export type AgentSnap = {
   sprite: string;
   consecutive_errors: number;
   last_error: string | null;
+  decision_paused?: boolean;
   trust_score: number;
   steal_count: number;
   inventory: Record<string, number>;

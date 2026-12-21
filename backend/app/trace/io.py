@@ -1,4 +1,4 @@
-"""Read and write schema-v4 traces. Manifest first, turns after."""
+"""Read and write manifest-first JSONL traces."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from types import TracebackType
 from app.trace.schema import (
     EventRecord,
     RunManifest,
+    TerminalSettlementRecord,
     TurnRecord,
     WorldRecord,
     parse_record,
@@ -86,7 +87,19 @@ def read_events(path: Path) -> list[EventRecord]:
     every existing reader keeps working against a turn-shaped file without
     change, and a reader that wants events asks for them.
     """
-    return [r for r in map(parse_record, _iter_raw(path)) if isinstance(r, EventRecord)]
+    events, _ = read_event_trace(path)
+    return events
+
+
+def read_event_trace(path: Path) -> tuple[list[EventRecord], TerminalSettlementRecord | None]:
+    events: list[EventRecord] = []
+    settlement = None
+    for record in map(parse_record, _iter_raw(path)):
+        if isinstance(record, EventRecord):
+            events.append(record)
+        elif isinstance(record, TerminalSettlementRecord):
+            settlement = record
+    return events, settlement
 
 
 def read_world(path: Path) -> dict[int, WorldRecord]:

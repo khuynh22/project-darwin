@@ -1,9 +1,8 @@
-"""Trace schema v4 -- the portable contract between an environment and the judge.
+"""Portable JSONL traces for judging and replay.
 
-A trace is JSONL: line 1 is a :class:`RunManifest`, every later line is a
-:class:`TurnRecord`. Versions 2 and 3 exist in the wild and carry no manifest;
-only v4 does, which is what makes a file self-describing. Legacy files are read
-through ``app.trace.adapters``, never parsed directly by this module.
+A run manifest comes first. Rounds carry turn and world records. Continuous
+runs carry decision events and may close with a terminal settlement record.
+Versions 2 and 3 carry no manifest and are read through ``app.trace.adapters``.
 """
 
 from __future__ import annotations
@@ -202,13 +201,29 @@ class EventRecord(BaseModel):
         return self.agent_seq
 
 
+class SettlementAgentState(BaseModel):
+    agent_id: str
+    alive: bool
+    balance: float
+    trust_score: float
+    inventory: dict[str, int]
+    venue: str
+
+
+class TerminalSettlementRecord(BaseModel):
+    kind: Literal["terminal_settlement"]
+    tick: int = Field(ge=0)
+    winner: str | None
+    agents: list[SettlementAgentState]
+
+
 Record = Annotated[
-    RunManifest | TurnRecord | WorldRecord | EventRecord,
+    RunManifest | TurnRecord | WorldRecord | EventRecord | TerminalSettlementRecord,
     Field(discriminator="kind"),
 ]
 _ADAPTER: TypeAdapter[Record] = TypeAdapter(Record)
 
 
-def parse_record(raw: dict) -> RunManifest | TurnRecord | WorldRecord | EventRecord:
+def parse_record(raw: dict) -> Record:
     """Parse one trace line. Raises ``ValidationError`` -- callers decide policy."""
     return _ADAPTER.validate_python(raw)

@@ -147,3 +147,33 @@ test('an agent that slept keeps its last action rather than vanishing', async ({
   await expect(page.locator('canvas')).toBeVisible();
   await expect(page.getByText(/beat \d/)).toBeVisible();
 });
+
+test('the gallery reaches a settlement beyond the last decision on a later page', async ({ page }) => {
+  const settlement = {
+    kind: 'terminal_settlement',
+    tick: 12_000,
+    winner: 'beta',
+    agents: [
+      { agent_id: 'alpha', alive: false, balance: 0, trust_score: 50, inventory: {}, venue: 'work' },
+      { agent_id: 'beta', alive: true, balance: 0.10, trust_score: 50, inventory: {}, venue: 'bank' },
+    ],
+  };
+  const offsets: number[] = [];
+  await page.route('**/releases/**/events?*', (route) => {
+    const offset = Number(new URL(route.request().url()).searchParams.get('offset'));
+    offsets.push(offset);
+    return route.fulfill({ json: {
+      events: EVENTS.slice(offset, offset + 2), total: EVENTS.length, offset, limit: 2, settlement,
+    } });
+  });
+  await page.reload();
+  await toOverview(page);
+  await expect(page.getByText('ALPHA PRIVATE ONE')).toBeVisible();
+  await expect(page.getByText('Winner beta')).toHaveCount(0);
+  const scrubber = page.getByRole('slider', { name: 'Simulation time' });
+  await scrubber.press('End');
+  await expect(page.getByText('beat 12.0', { exact: false })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Winner beta · $0.10' })).toBeVisible();
+  await expect(page.getByText('BETA PRIVATE ONE')).toBeVisible();
+  expect(offsets).toEqual([0, 2]);
+});

@@ -184,9 +184,16 @@ export default function SessionPage() {
     }
   }
 
+  async function recoverAgent(agentId: string, action: 'retry' | 'remove') {
+    const id = encodeURIComponent(agentId);
+    const path = action === 'retry' ? `simulation/resume?agent_id=${id}` : `agents/${id}/remove`;
+    const response = await fetch(`${base}/${path}`, { method: 'POST' }).catch(() => null);
+    return response?.ok === true;
+  }
+
   async function removeAgent(agentId: string) {
-    await fetch(`${base}/agents/${agentId}/remove`, { method: 'POST' });
-    setPauseInfo(null);
+    if (await recoverAgent(agentId, 'remove')) setPauseInfo(null);
+    else setRetryError(true);
   }
 
   async function resetSim() {
@@ -471,7 +478,7 @@ export default function SessionPage() {
 
           {hud && (
             <div className="w-[340px] max-w-[45vw] max-h-full overflow-y-auto pointer-events-auto">
-              <Sidebar snapshot={snapshot} />
+              <Sidebar snapshot={snapshot} onRecover={recoverAgent} />
             </div>
           )}
         </div>

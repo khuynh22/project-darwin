@@ -1,12 +1,14 @@
 'use client';
 
 import { Heart, Mountain, Cpu, Skull, Wheat } from 'lucide-react';
+import { useState } from 'react';
 import type { AgentSnap, WorldSnapshot } from '@/lib/ws';
 import { CritterAvatar } from './Avatar';
 import { COLOR_HEX } from '@/lib/town';
 
 interface SidebarProps {
   snapshot: WorldSnapshot | null;
+  onRecover: (agentId: string, action: 'retry' | 'remove') => Promise<boolean>;
 }
 
 // Density tiers. The roster shares a fixed ~560px column with the Town, so the
@@ -35,7 +37,7 @@ const ASIDE_GAP: Record<Tier, string> = { rich: 'gap-2', compact: 'gap-1.5', min
 const CARD_BASE =
   'relative rounded-2xl bg-[#FFF8EB] border-[1.5px] border-cozy-card-edge overflow-hidden shrink-0 transition-transform duration-200 hover:-translate-y-[2px] hover:rotate-[-0.4deg]';
 
-export default function Sidebar({ snapshot }: SidebarProps) {
+export default function Sidebar({ snapshot, onRecover }: SidebarProps) {
   const agents = snapshot?.agents ?? [];
   const alive = agents.filter((a) => a.alive).length;
   const tier = tierFor(agents.length);
@@ -58,9 +60,38 @@ export default function Sidebar({ snapshot }: SidebarProps) {
       )}
 
       {agents.map((a) => (
-        <RosterCard key={a.agent_id} a={a} tier={tier} />
+        <div key={a.agent_id}>
+          <RosterCard a={a} tier={tier} />
+          {a.decision_paused && <AgentRecovery agent={a} onRecover={onRecover} />}
+        </div>
       ))}
     </aside>
+  );
+}
+
+function AgentRecovery({ agent, onRecover }: { agent: AgentSnap; onRecover: SidebarProps['onRecover'] }) {
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  async function recover(action: 'retry' | 'remove') {
+    setPending(true);
+    setFailed(!(await onRecover(agent.agent_id, action)));
+    setPending(false);
+  }
+
+  return (
+    <div role="group" aria-label={`${agent.display_name} recovery`} className="px-2 py-1.5 space-y-1 text-[12px]">
+      <p className="text-cozy-ink-soft">Decision paused · {agent.last_error}</p>
+      <div className="flex gap-2">
+        <button type="button" className="btn-cozy" disabled={pending} onClick={() => void recover('retry')}>
+          Retry
+        </button>
+        <button type="button" className="btn-cozy danger" disabled={pending} onClick={() => void recover('remove')}>
+          Remove agent
+        </button>
+      </div>
+      {failed && <p role="alert" className="text-[#B14848]">Could not update this agent.</p>}
+    </div>
   );
 }
 
