@@ -54,7 +54,8 @@ test('Retry submits only the unfinished turns after the pause clears', async ({ 
   await page.goto(`/session/${SESSION}`);
   await expect.poll(() => Boolean(socket)).toBe(true);
   await page.getByRole('button', { name: '+10', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'A critter got stuck' });
+  const dialog = page.getByRole('dialog', { name: 'A critter got stuck' })
+    .and(page.locator('[data-state="open"]'));
   await expect(dialog.getByText('InvalidToolCalls')).toBeVisible();
   await expect(page.getByText('05', { exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Retry' }).click();
@@ -62,9 +63,9 @@ test('Retry submits only the unfinished turns after the pause clears', async ({ 
   expect(operations).toEqual(['run?turns=10', 'simulation/resume']);
 
   await dialog.getByRole('button', { name: 'Retry' }).click();
-  await expect(dialog).toBeHidden();
   await expect.poll(() => operations).toEqual([
     'run?turns=10', 'simulation/resume', 'simulation/resume', 'run?turns=5',
   ]);
+  await expect(dialog).toHaveCount(0);
   await expect(page.getByText('10', { exact: true })).toBeVisible();
 });
