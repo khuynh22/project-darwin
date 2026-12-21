@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import CONDITIONS
 from app.config import get_settings
@@ -578,6 +579,16 @@ async def _drive_locked(session_id: str, count: int):
         return await _drive_agents(session_id, cap, runtime, agents)
 
 
+async def _paused_round_agent(session: AsyncSession, session_id: str) -> Agent | None:
+    return await session.scalar(
+        select(Agent).where(
+            Agent.session_id == session_id,
+            Agent.alive.is_(True),
+            Agent.last_error.is_not(None),
+        ).order_by(Agent.agent_id).limit(1)
+    )
+
+
 async def _drive_agents(session_id, cap, runtime, agents):
     apex = None
     eliminated: list[str] = []
@@ -598,9 +609,13 @@ async def _drive_agents(session_id, cap, runtime, agents):
             if sim is None:
                 return _not_found(session_id)
             if sim.status == "paused":
-                return {"session_id": session_id, "final_turn": sim.current_turn,
-                        "paused": True, "reason": "Explicit resume required after decision failure",
-                        "remaining_turns": remaining_turns, "apex": None, "eliminated": eliminated}
+                blocked = await _paused_round_agent(session, session_id)
+                return {
+                    "session_id": session_id, "final_turn": sim.current_turn, "paused": True,
+                    "agent_id": blocked.agent_id if blocked else None,
+                    "reason": blocked.last_error if blocked else "Explicit resume required after decision failure",
+                    "remaining_turns": remaining_turns, "apex": None, "eliminated": eliminated,
+                }
             sim.current_turn += 1
             turn = sim.current_turn
             result = await run_turn(
@@ -795,6 +810,10 @@ async def _remove_agent(session_id: str, agent_id: str):
         agent.eliminated_at_turn = sim.current_turn
         agent.consecutive_errors = 0
         agent.last_error = None
+        if sim.status == "paused":
+            await session.flush()
+            if await _paused_round_agent(session, session_id) is None:
+                sim.status = "ready"
         if sim.event_clock and "pending" in sim.event_clock:
             scheduler = Scheduler.from_checkpoint(sim.event_clock)
             scheduler.retire(agent_id)

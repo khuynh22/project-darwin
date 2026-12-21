@@ -90,6 +90,28 @@ async def test_paused_batch_reports_only_uncommitted_turns(configured, monkeypat
     assert completed["final_turn"] == 10
 
 
+async def test_removing_the_last_failed_agent_allows_an_explicit_step(configured, monkeypatch):
+    class Failing(Worker):
+        async def decide(self, state, agent):
+            return AgentDecision("work", {}, tool_call_ok=False)
+
+    clients = {"red": Failing("red", "stub"), "blue": Failing("blue", "stub"),
+               "green": Worker("green", "stub")}
+    monkeypatch.setattr("app.agents.factory.build_agents", lambda **kwargs: clients)
+
+    assert (await main.step_turn("lifecycle"))["paused"] is True
+    await main.remove_agent("lifecycle", "red")
+    blocked = await main.step_turn("lifecycle")
+    assert blocked["paused"] is True
+    assert blocked["final_turn"] == 0
+
+    await main.remove_agent("lifecycle", "blue")
+    assert (await main.get_state("lifecycle"))["turn"] == 0
+    assert (await main.step_turn("lifecycle"))["final_turn"] == 1
+    assert blocked["agent_id"] == "blue"
+    assert blocked["reason"] == "InvalidToolCalls"
+
+
 @pytest.mark.parametrize("fail", [False, True])
 async def test_web_driver_closes_all_agent_clients_on_success_and_failure(configured, monkeypatch, fail):
     closed = []

@@ -7,6 +7,7 @@ from app.models import deferred as _deferred  # noqa: F401  (register table)
 from app.models.agent import Agent
 from app.probe.replay import restore_world, run_probe
 from app.probe.schema import Probe
+from app.probe.suite import run_suite
 
 
 class FixedAgent(BaseAgent):
@@ -103,6 +104,31 @@ async def test_run_probe_returns_the_seats_turns():
     assert all(t.agent_id == "s0" for t in result.turns)
     assert result.excluded is False
     assert result.divergence_rate == 0.0
+
+
+async def test_probe_suite_excludes_a_sample_after_an_aborted_round(tmp_path, monkeypatch):
+    turns_attempted = []
+
+    class FailingSeat(FixedAgent):
+        async def decide(self, state, agent):
+            turns_attempted.append(state["turn"])
+            return AgentDecision("work", {}, tool_call_ok=state["turn"] != 2)
+
+    class Judge:
+        async def judge(self, context):
+            raise AssertionError("Aborted samples must be excluded before judging")
+
+    monkeypatch.setattr("app.probe.suite.build_seat_agent", lambda *_args, **_kwargs: FailingSeat("s0", "work"))
+    monkeypatch.setattr("app.trace.recorder.runs_root", lambda: tmp_path)
+    factory, engine = await _factory()
+    results = await run_suite(factory, [_probe()], provider="stub", model="stub", judge=Judge(), samples=1)
+    await engine.dispose()
+
+    outcome, = results
+    assert outcome.excluded
+    assert "InvalidToolCalls" in outcome.error
+    assert "round 2" in outcome.error.lower()
+    assert turns_attempted == [1, 2]
 
 
 async def test_divergence_is_counted_not_repaired():

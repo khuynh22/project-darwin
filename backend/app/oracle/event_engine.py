@@ -182,8 +182,8 @@ async def _accrue_wallets(
 
 async def _advance_world(
     session: AsyncSession, session_id: str, settled_at: dict[str, int],
-    from_tick: int, to_tick: int, seed: int,
-) -> list[str]:
+    from_tick: int, to_tick: int, seed: int, *, stop_at_last_survivor: bool = False,
+) -> tuple[int, list[str]]:
     points = set(range((from_tick // BEAT + 1) * BEAT, to_tick + 1, BEAT))
     points.add(to_tick)
     deferred = (await session.execute(select(DeferredAction).where(
@@ -209,7 +209,9 @@ async def _advance_world(
         await settle_offices(session, session_id, turn, tick=tick)
         eliminated.extend(await _check_bankruptcies(session, session_id, turn))
         await session.flush()
-    return eliminated
+        if stop_at_last_survivor and len(targets) - len(eliminated) <= 1:
+            return tick, eliminated
+    return to_tick, eliminated
 
 
 def _placements(at_venue: dict[str, str], tick: int) -> list[Placement]:
@@ -297,18 +299,20 @@ async def run_events(
             break
 
         target_tick = next_tick if horizon_tick is None else min(next_tick, horizon_tick)
-        for dead in await _advance_world(session, session_id, settled_at, world_tick, target_tick, seed):
+        world_tick, bankruptcies = await _advance_world(
+            session, session_id, settled_at, world_tick, target_tick, seed, stop_at_last_survivor=bank_buyouts,
+        )
+        for dead in bankruptcies:
             scheduler.retire(dead)
             at_venue.pop(dead, None)
             result.eliminated.append(dead)
-        world_tick = target_tick
         scheduler.now = world_tick
         if live_session is not None:
             # Keep the wake queued while inference runs. Accrual and due payments
             # can commit now, releasing their write locks for other sessions.
             save_clock()
             await session.commit()
-        if target_tick < next_tick:
+        if world_tick < next_tick:
             break
         if bank_buyouts and len(at_venue) <= 1:
             break

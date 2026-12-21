@@ -88,6 +88,7 @@ async def run_cell(
                     condition=cell.condition,
                     record_trace=False,
                 )
+            result.require_committed(turn)
             turns_run = turn
             if result.eliminated:
                 eliminated.extend(result.eliminated)

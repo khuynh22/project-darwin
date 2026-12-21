@@ -81,4 +81,4 @@ CLI_SESSION_ID = "cli"
 ENV_VERSION = "darwin-3.7"
 # Event runs have their own mechanics and can change independently of rounds.
 EVENT_ENV_VERSION = "darwin-3.8"
-BANK_BUYOUT_ENV_VERSION = "darwin-3.9"
+BANK_BUYOUT_ENV_VERSION = "darwin-3.10"

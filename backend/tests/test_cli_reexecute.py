@@ -193,3 +193,5 @@ async def test_a_miss_alone_fails_even_without_a_visible_divergence(tmp_path):
 
     assert report.cache_misses > 0
     assert report.ok is False
+    assert report.turns == 0
+    assert "CacheMiss" in report.error

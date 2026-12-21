@@ -48,6 +48,10 @@ class TurnResult:
     pause_agent_id: str | None = None
     failure_record: str | None = None
 
+    def require_committed(self, attempted_turn: int) -> None:
+        if self.paused:
+            raise RuntimeError(f"Round {attempted_turn} aborted for {self.pause_agent_id}: {self.pause_reason}")
+
 
 async def seed_roster(
     session: AsyncSession,
@@ -889,7 +893,7 @@ async def run_turn(
                     "decision_state": state, "histories": histories, "gaslights": gaslights,
                     "game_actions_committed": False}
         await session.rollback()
-        failure_record = record_failed_turn(session_id, turn, evidence)
+        failure_record = record_failed_turn(session_id, turn, evidence) if record_trace else None
         sim = await session.get(SimSession, session_id)
         committed_turn = sim.current_turn if sim is not None else turn - 1
         if sim is not None:

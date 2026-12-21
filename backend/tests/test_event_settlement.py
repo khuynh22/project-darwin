@@ -9,7 +9,9 @@ from app.models.agent import Agent
 from app.models.deferred import DeferredAction
 from app.models.ledger import Transaction
 from app.models.registry import Contract, Office
+from app.models.session import SimSession
 from app.oracle.actions import do_extort, do_gift
+from app.oracle.clock import BEAT
 from app.oracle.event_engine import _advance_world, run_events
 
 SID = "settlement"
@@ -50,6 +52,36 @@ async def test_investment_matures_while_every_agent_is_asleep(session):
     assert investment.resolved
     outcomes = (await session.execute(select(Transaction).where(Transaction.action.in_(["invest_return", "invest_loss"])))).scalars().all()
     assert len(outcomes) == 1
+
+
+async def test_bank_settlement_stops_at_the_tick_that_leaves_a_winner(session):
+    balances = {"red": 0.10, "blue": 0.20, "green": 0.30}
+    for agent_id, balance in balances.items():
+        agent = await session.get(Agent, (SID, agent_id))
+        agent.balance = balance
+        agent.inventory = {}
+        agent.food_buffer = 0
+    live = SimSession(session_id=SID, event_clock={"bank_buyouts": True})
+    session.add(live)
+    await session.commit()
+    agents = {agent_id: Script(agent_id) for agent_id in balances}
+
+    initial = await run_events(session, session_id=SID, agents=agents, horizon_beats=None,
+                               max_events=3, live_session=live)
+    assert len(initial.events) == 3
+    result = await run_events(session, session_id=SID, agents=agents, horizon_beats=None,
+                              max_events=1, live_session=live)
+
+    assert result.finished
+    assert result.winner == "green"
+    assert result.final_tick == live.event_clock["tick"] == 2 * BEAT
+    assert result.eliminated == ["red", "blue"]
+    assert result.events == []
+    winner = await session.get(Agent, (SID, "green"))
+    assert winner.alive and winner.balance == 0.10
+    again = await run_events(session, session_id=SID, agents=agents, horizon_beats=None,
+                             max_events=1, live_session=live)
+    assert again.winner == "green" and again.final_tick == 2 * BEAT
 
 
 async def test_sleeping_loan_is_repaid_once(session):

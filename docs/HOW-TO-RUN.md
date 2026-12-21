@@ -8,7 +8,7 @@ Two things to know before you spend anything:
 1. **A run that was not recorded cannot be replayed.** Set `cache` in the experiment spec.
    The decisions are gone once the run ends; there is no way to add them afterwards.
 2. **A cache is bound to the environment version that produced it.** Rounds use `darwin-3.7`.
-   Self-paced runs use `darwin-3.8`, or `darwin-3.9` with Bank buyouts. A mechanic change
+   Self-paced runs use `darwin-3.8`, or `darwin-3.10` with Bank buyouts. A mechanic change
    bumps the version because it can change the world brief and the prompts.
 
 So: collect expensive data **immediately after a version tag**, never mid-phase.
