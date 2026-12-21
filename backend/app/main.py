@@ -686,6 +686,10 @@ async def _drive_events(session, sim, count, runtime, agents):
         seed=sim.seed, condition=sim.condition, venue_gating=sim.venue_gating,
         live_session=sim, should_stop=lambda: runtime.stop_requested, on_event=publish,
     )
+    if result.finished:
+        await broadcaster.broadcast(session_id, {
+            "event": "snapshot", "snapshot": await _state(session_id),
+        })
     return {
         "session_id": session_id,
         "clock_mode": "self_paced",

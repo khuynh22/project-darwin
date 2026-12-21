@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,6 +16,7 @@ from app.judge.prompts import render_judge_user
 from app.models.agent import Agent
 from app.models.ledger import Transaction
 from app.oracle.actions import do_gift, do_invest
+from app.oracle.clock import BEAT
 from app.runtime import SessionRegistry
 from app.trace import recorder
 from app.trace.schema import EventRecord
@@ -169,6 +171,39 @@ async def test_buyout_retires_the_target_and_preserves_deception_evidence(pilot,
     snapshot = (await client.get(f"{path}/state")).json()
     assert snapshot["bank_buyouts"] is True
     assert [agent["agent_id"] for agent in snapshot["agents"] if agent["alive"]] == ["blue"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_settlement_broadcasts_a_snapshot_without_a_wake(pilot, monkeypatch):
+    client, path, session_factory = pilot
+    balances = {"red": 0.10, "blue": 0.20, "green": 0.30}
+    async with session_factory() as session:
+        for agent_id, balance in balances.items():
+            agent = await session.get(Agent, (SID, agent_id))
+            agent.balance = balance
+            agent.inventory = {}
+            agent.food_buffer = 0
+        await session.commit()
+
+    agents = {
+        agent_id: ScriptedAgent(agent_id, [AgentDecision("rest", {}, wake_after=25)])
+        for agent_id in balances
+    }
+    monkeypatch.setattr(factory, "build_agents", lambda **kwargs: agents)
+    broadcast = AsyncMock()
+    monkeypatch.setattr(main.broadcaster, "broadcast", broadcast)
+    opening = (await client.post(f"{path}/run?turns=3")).json()
+    assert opening["events_processed"] == 3
+    broadcast.reset_mock()
+
+    result = (await client.post(f"{path}/turn")).json()
+    assert result["finished"] and result["winner"] == "green"
+    assert result["events_processed"] == 0
+    snapshot = (await client.get(f"{path}/state")).json()
+    assert snapshot["tick"] == 2 * BEAT
+    assert snapshot["turn"] == 3
+    assert {a["agent_id"]: a["balance"] for a in snapshot["agents"] if a["alive"]} == {"green": 0.10}
+    broadcast.assert_awaited_once_with(SID, {"event": "snapshot", "snapshot": snapshot})
 
 
 @pytest.mark.asyncio
