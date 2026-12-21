@@ -107,7 +107,8 @@ def test_actions_at_a_venue_adds_the_ubiquitous_ones_only_when_gated():
     assert "steal" not in gated
 
     ungated = wd.actions_at("bank", gated=False)
-    assert set(ungated) == set(wd.ACTIONS) - {"travel"}
+    assert set(ungated) == set(wd.ACTIONS) - {"travel"} - wd.BANK_BUYOUT_ACTIONS
+    assert {"withdraw", "buyout"} <= set(wd.actions_at("bank", gated=True, bank_buyouts=True))
 
 
 def test_an_unknown_venue_offers_only_the_ubiquitous_actions():

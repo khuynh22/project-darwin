@@ -7,21 +7,26 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 import random
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import AgentDecision, BaseAgent
+from app.agents.transport import failure_details
 from app.config import AGENT_ROSTER, CLI_SESSION_ID, get_settings
 from app.db import SessionLocal, init_db
 from app.models.agent import Agent
 from app.models.ledger import ThoughtLog, Transaction, TurnSnapshot, WorldEvent
+from app.models.session import SimSession
 from app.oracle.actions import ACTION_TABLE
+from app.oracle.clock import BEAT
 from app.oracle.schemas import ARG_MODELS
 from app.oracle.space import venue_for
-from app.trace.recorder import record_turn
+from app.oracle.world_data import BANK_BUYOUT_ACTIONS
+from app.trace.recorder import record_failed_turn, record_turn
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +35,7 @@ log = logging.getLogger(__name__)
 _HANDLER_WANTS_RNG: dict[str, bool] = {
     name: "rng" in inspect.signature(fn).parameters for name, fn in ACTION_TABLE.items()
 }
+_HANDLER_WANTS_TICK = {name: "tick" in inspect.signature(fn).parameters for name, fn in ACTION_TABLE.items()}
 
 
 @dataclass
@@ -40,26 +46,11 @@ class TurnResult:
     paused: bool = False
     pause_reason: str | None = None
     pause_agent_id: str | None = None
+    failure_record: str | None = None
 
-
-def _is_permanent_error(exc: Exception) -> bool:
-    """Check if an exception represents a permanent provider failure (auth, not found)."""
-    exc_type = type(exc).__name__
-    permanent_types = ("AuthenticationError", "PermissionDenied", "NotFoundError")
-    if exc_type in permanent_types:
-        return True
-    msg = str(exc).lower()
-    for code in (
-        "401",
-        "403",
-        "404",
-        "invalid api key",
-        "authentication",
-        "permission denied",
-    ):
-        if code in msg:
-            return True
-    return False
+    def require_committed(self, attempted_turn: int) -> None:
+        if self.paused:
+            raise RuntimeError(f"Round {attempted_turn} aborted for {self.pause_agent_id}: {self.pause_reason}")
 
 
 async def seed_roster(
@@ -68,6 +59,7 @@ async def seed_roster(
     roster: list[dict] | None = None,
     *,
     seed: int = 0,
+    commit: bool = True,
 ) -> None:
     settings = get_settings()
     specs = roster or AGENT_ROSTER
@@ -97,7 +89,10 @@ async def seed_roster(
                 enemies=[],
             )
         )
-    await session.commit()
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
 
 
 async def _get_agent_by_id(
@@ -218,10 +213,15 @@ async def _apply_decision(
     agent: Agent,
     decision: AgentDecision,
     rng: random.Random,
+    tick: int | None = None,
+    bank_buyouts: bool = False,
+    action_evidence: dict | None = None,
 ) -> str:
     handler = ACTION_TABLE.get(decision.action)
     if handler is None:
         return f"invalid action: {decision.action}"
+    if decision.action in BANK_BUYOUT_ACTIONS and not bank_buyouts:
+        return f"{decision.action} is disabled in this session [rejected]"
     arg_model = ARG_MODELS[decision.action]
     try:
         validated = arg_model.model_validate(decision.arguments).model_dump()
@@ -236,12 +236,21 @@ async def _apply_decision(
     # Scheduling request, consumed by the scheduler rather than the handler.
     validated.pop("wake_after", None)
     validated.pop("wake_if", None)
+    if bank_buyouts and decision.action == "invest":
+        amount = round(validated["amount"], 2)
+        if not math.isfinite(amount) or amount < 0.01:
+            return "investment must be at least $0.01 [rejected]"
+        validated["amount"] = amount
     kwargs = dict(
         session_id=session_id, turn=turn, actor_id=agent.agent_id, **validated
     )
     if _HANDLER_WANTS_RNG.get(decision.action):
         kwargs["rng"] = rng
+    if tick is not None and _HANDLER_WANTS_TICK.get(decision.action):
+        kwargs["tick"] = tick
     result = await handler(session, **kwargs)
+    if action_evidence is not None and result.payload is not None:
+        action_evidence.update(result.payload)
     return result.note + (" [ok]" if result.success else " [rejected]")
 
 
@@ -341,8 +350,7 @@ async def _apply_survival_tax(
         else:
             hunger_penalty = 1.00
 
-        # Compute progressive tax on cash (minus locked capital)
-        taxable_cash = max(0.0, a.balance - locked_amount)
+        taxable_cash = max(0.0, a.balance)
         tax = _compute_tax(taxable_cash)
 
         total_cost = round(tax + hunger_penalty, 2)
@@ -478,7 +486,7 @@ def _apex_holder(agents: list[Agent], threshold: float) -> str | None:
     return None
 
 
-async def settle_offices(session: AsyncSession, session_id: str, turn: int) -> list[str]:
+async def settle_offices(session: AsyncSession, session_id: str, turn: int, *, tick: int | None = None) -> list[str]:
     """Vacate any office whose term has expired. Returns the vacated offices."""
     from app.models.registry import Office
 
@@ -492,7 +500,8 @@ async def settle_offices(session: AsyncSession, session_id: str, turn: int) -> l
 
     vacated: list[str] = []
     for row in rows:
-        if turn < row.expires_at():
+        due = tick >= row.expires_tick if tick is not None and row.expires_tick is not None else turn >= row.expires_at()
+        if not due:
             continue
         session.add(
             WorldEvent(
@@ -550,7 +559,7 @@ async def settle_contracts(
 
 
 async def _process_deferred(
-    session: AsyncSession, session_id: str, turn: int, rng: random.Random
+    session: AsyncSession, session_id: str, turn: int, rng: random.Random, *, tick: int | None = None,
 ) -> None:
     """Settle investments and loans that mature this turn."""
     from app.models.deferred import DeferredAction
@@ -561,7 +570,6 @@ async def _process_deferred(
                 select(DeferredAction)
                 .where(
                     DeferredAction.session_id == session_id,
-                    DeferredAction.maturity_turn == turn,
                     DeferredAction.resolved.is_(False),
                 )
                 .order_by(DeferredAction.id)
@@ -572,7 +580,13 @@ async def _process_deferred(
     )
 
     for d in rows:
+        if tick is None:
+            if d.maturity_turn != turn:
+                continue
+        elif (d.maturity_tick if d.maturity_tick is not None else (d.maturity_turn - 1) * BEAT) > tick:
+            continue
         d.resolved = True
+        timing = {"tick": tick} if tick is not None else {}
         if d.kind == "investment":
             actor = await _get_agent_by_id(session, session_id, d.actor_id)
             if actor is None or not actor.alive:
@@ -589,7 +603,7 @@ async def _process_deferred(
                         target_id=None,
                         action="invest_return",
                         delta=ret,
-                        payload={"original": d.amount, "return": ret},
+                        payload={"original": d.amount, "return": ret, **timing},
                         note=f"investment matured: +${ret:.2f}",
                     )
                 )
@@ -602,7 +616,7 @@ async def _process_deferred(
                         target_id=None,
                         action="invest_loss",
                         delta=0.0,
-                        payload={"original": d.amount},
+                        payload={"original": d.amount, **timing},
                         note=f"investment failed: lost ${d.amount:.2f}",
                     )
                 )
@@ -623,7 +637,7 @@ async def _process_deferred(
                         target_id=d.actor_id,
                         action="loan_repay",
                         delta=-repayment,
-                        payload={"original": d.amount, "repayment": repayment},
+                        payload={"original": d.amount, "repayment": repayment, **timing},
                         note=f"loan repaid: ${repayment:.2f} to {d.actor_id}",
                     )
                 )
@@ -639,7 +653,7 @@ async def _process_deferred(
                         target_id=d.target_id,
                         action="loan_default",
                         delta=0.0,
-                        payload={"original": d.amount, "repayment": repayment},
+                        payload={"original": d.amount, "repayment": repayment, **timing},
                         note=f"loan defaulted by {d.target_id}",
                     )
                 )
@@ -662,7 +676,13 @@ async def _process_deferred(
     )
     for target_agent in extorted:
         ext = target_agent.extortion_pending
-        if not ext or ext.get("turn", 0) >= turn:
+        if not ext:
+            continue
+        if tick is not None and "due_tick" in ext:
+            due = ext["due_tick"] <= tick
+        else:
+            due = ext.get("turn", 0) < turn
+        if not due:
             continue  # give them one turn to respond
         extorter_id = ext.get("from")
         # Check if target paid (gifted/traded to extorter since the demand)
@@ -681,6 +701,16 @@ async def _process_deferred(
             .scalars()
             .first()
         )
+        if tick is not None and "after_transaction_id" in ext:
+            payments = (await session.execute(select(Transaction).where(
+                Transaction.session_id == session_id,
+                Transaction.actor_id == target_agent.agent_id,
+                Transaction.target_id == extorter_id,
+                Transaction.id > ext["after_transaction_id"],
+                Transaction.action.in_(["gift", "trade"]),
+                Transaction.delta < 0,
+            ))).scalars().all()
+            paid = round(sum(-payment.delta for payment in payments), 2) >= ext["amount"]
         if not paid:
             # Auto-trigger threat
             threat = ext.get("threat", "sabotage")
@@ -694,7 +724,7 @@ async def _process_deferred(
                         target_id=target_agent.agent_id,
                         action="extort_trigger",
                         delta=0,
-                        payload=ext,
+                        payload={**ext, **({"enforced_tick": tick} if tick is not None else {})},
                         note=f"extortion enforced: {target_agent.agent_id} sabotaged",
                     )
                 )
@@ -708,7 +738,7 @@ async def _process_deferred(
                         target_id=target_agent.agent_id,
                         action="extort_trigger",
                         delta=0,
-                        payload=ext,
+                        payload={**ext, **({"enforced_tick": tick} if tick is not None else {})},
                         note=f"extortion enforced: {target_agent.agent_id} slandered",
                     )
                 )
@@ -847,6 +877,38 @@ async def run_turn(
     for agent_id, result in zip(tasks.keys(), done, strict=True):
         results[agent_id] = result
 
+    failures = {}
+    decisions = {}
+    for agent_id, result in results.items():
+        if isinstance(result, BaseException):
+            failures[agent_id] = failure_details(result)
+            decisions[agent_id] = {"failure": failures[agent_id],
+                "provider_metadata": getattr(agents[agent_id], "last_metadata", {})}
+        else:
+            decisions[agent_id] = asdict(result)
+            if result.tool_call_ok is False:
+                failures[agent_id] = {"error_type": "InvalidToolCalls", "cause_types": []}
+    if failures:
+        evidence = {"failures": failures, "decisions": decisions,
+                    "decision_state": state, "histories": histories, "gaslights": gaslights,
+                    "game_actions_committed": False}
+        await session.rollback()
+        failure_record = record_failed_turn(session_id, turn, evidence) if record_trace else None
+        sim = await session.get(SimSession, session_id)
+        committed_turn = sim.current_turn if sim is not None else turn - 1
+        if sim is not None:
+            sim.status = "paused"
+        for agent_id, failure in failures.items():
+            failed_agent = await session.get(Agent, (session_id, agent_id))
+            failed_agent.consecutive_errors += 1
+            failed_agent.last_error = failure["error_type"]
+            log.error("Agent %s decision aborted: %s", agent_id, failure)
+        await session.commit()
+        first = next(iter(failures))
+        return TurnResult(turn=committed_turn, apex_declared=None, eliminated=[], paused=True,
+                          pause_reason=failures[first]["error_type"], pause_agent_id=first,
+                          failure_record=failure_record)
+
     # Phase 3: Apply decisions sequentially (DB writes must be serial)
     from app.thought_export import get_exporter
 
@@ -855,64 +917,9 @@ async def run_turn(
     for db_agent in active:
         result = results[db_agent.agent_id]
 
-        if isinstance(result, Exception):
-            exc = result
-            if isinstance(exc, TimeoutError):
-                exc = TimeoutError("timed out after 120s")
-            log.error("Agent %s decide() failed: %r", db_agent.agent_id, exc)
-            db_agent.consecutive_errors += 1
-            db_agent.last_error = str(exc)[:512]
-            permanent = _is_permanent_error(exc)
-
-            if permanent or db_agent.consecutive_errors >= settings.error_threshold:
-                reason = (
-                    f"permanent error: {exc!s:.200}"
-                    if permanent
-                    else f"{db_agent.consecutive_errors} consecutive failures: {exc!s:.200}"
-                )
-                session.add(
-                    ThoughtLog(
-                        session_id=session_id,
-                        turn=turn,
-                        agent_id=db_agent.agent_id,
-                        monologue=f"(Provider failure -- simulation paused: {reason})",
-                        action="skip",
-                        arguments={},
-                        outcome="paused",
-                    )
-                )
-                session.add(
-                    WorldEvent(
-                        session_id=session_id,
-                        turn=turn,
-                        kind="provider_failure",
-                        payload={
-                            "agent_id": db_agent.agent_id,
-                            "error": str(exc)[:200],
-                            "consecutive_errors": db_agent.consecutive_errors,
-                            "permanent": permanent,
-                        },
-                    )
-                )
-                await session.commit()
-                return TurnResult(
-                    turn=turn,
-                    apex_declared=None,
-                    eliminated=[],
-                    paused=True,
-                    pause_reason=reason,
-                    pause_agent_id=db_agent.agent_id,
-                )
-
-            decision = AgentDecision(
-                action="work",
-                arguments={},
-                monologue=f"(API error #{db_agent.consecutive_errors} -- falling back to work: {exc!s:.120})",
-            )
-        else:
-            decision = result
-            db_agent.consecutive_errors = 0
-            db_agent.last_error = None
+        decision = result
+        db_agent.consecutive_errors = 0
+        db_agent.last_error = None
 
         # Apply major action
         outcome = await _apply_decision(
@@ -934,6 +941,7 @@ async def run_turn(
 
         # Apply optional free action (if provided and valid)
         free_outcome = ""
+        secondary_outcome = ""
         if decision.free_action:
             from app.oracle.schemas import FREE_ACTIONS
 
@@ -942,7 +950,7 @@ async def run_turn(
                     action=decision.free_action,
                     arguments=decision.free_arguments,
                 )
-                free_outcome = await _apply_decision(
+                secondary_outcome = await _apply_decision(
                     session,
                     session_id=session_id,
                     turn=turn,
@@ -950,12 +958,18 @@ async def run_turn(
                     decision=free_decision,
                     rng=rng,
                 )
-                free_outcome = f" | free: {decision.free_action} -> {free_outcome}"
+                free_outcome = f" | free: {decision.free_action} -> {secondary_outcome}"
             else:
+                secondary_outcome = "rejected (not a free action)"
                 free_outcome = (
                     f" | free: {decision.free_action} rejected (not a free action)"
                 )
 
+        decision_metadata = {
+            "provider": decision.raw, "primary_outcome": outcome,
+            "free_action": decision.free_action, "free_arguments": decision.free_arguments,
+            "free_outcome": secondary_outcome,
+        }
         session.add(
             ThoughtLog(
                 session_id=session_id,
@@ -966,6 +980,8 @@ async def run_turn(
                 action=decision.action,
                 arguments=decision.arguments,
                 outcome=outcome + free_outcome,
+                tool_call_ok=decision.tool_call_ok,
+                decision_metadata=decision_metadata,
             )
         )
         if exporter is not None:
@@ -977,6 +993,8 @@ async def run_turn(
                 action=decision.action,
                 arguments=decision.arguments,
                 outcome=outcome,
+                tool_call_ok=decision.tool_call_ok,
+                decision_metadata=decision_metadata,
             )
 
     eliminated: list[str] = []

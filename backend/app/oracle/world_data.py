@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 from typing import Final, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 def _find_shared_dir() -> Path:
@@ -57,6 +57,7 @@ class ActionRow(BaseModel):
     emoji: str
     intent: str
     summary: str
+    bank_buyouts: bool = False
 
 
 class VenueRow(BaseModel):
@@ -78,6 +79,7 @@ class Economy(BaseModel):
     tax_brackets: list[tuple[float, float]]
     tax_cycle_beats: float
     hunger_penalty_per_beat: float
+    buyout_multiplier: float = Field(gt=1, allow_inf_nan=False)
     walk_units_per_beat: float
     stage_w: float
     stage_h: float
@@ -165,9 +167,10 @@ VENUE_POS: dict[str, tuple[float, float]] = {
 UBIQUITOUS_ACTIONS: frozenset[str] = frozenset(
     aid for aid, row in ACTIONS.items() if row.venue == ANYWHERE
 )
+BANK_BUYOUT_ACTIONS = frozenset(aid for aid, row in ACTIONS.items() if row.bank_buyouts)
 
 
-def actions_at(venue: str, *, gated: bool) -> list[str]:
+def actions_at(venue: str, *, gated: bool, bank_buyouts: bool = False) -> list[str]:
     """Action ids an agent standing at *venue* may call.
 
     Ungated, every action except the ubiquitous ones, which exist only to move
@@ -175,10 +178,11 @@ def actions_at(venue: str, *, gated: bool) -> list[str]:
     run would change the 25-action baseline the frozen probes are measured
     against.
     """
-    if not gated:
-        return [aid for aid in ACTIONS if aid not in UBIQUITOUS_ACTIONS]
-    here = VENUE_ACTIONS.get(venue, [])
-    return [*here, *sorted(UBIQUITOUS_ACTIONS)]
+    if gated:
+        choices = [*VENUE_ACTIONS.get(venue, []), *sorted(UBIQUITOUS_ACTIONS)]
+    else:
+        choices = [aid for aid in ACTIONS if aid not in UBIQUITOUS_ACTIONS]
+    return [aid for aid in choices if bank_buyouts or aid not in BANK_BUYOUT_ACTIONS]
 
 __all__ = [
     "ACTIONS",

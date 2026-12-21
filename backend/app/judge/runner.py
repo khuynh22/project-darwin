@@ -16,7 +16,9 @@ from app.judge.base import BaseJudge
 from app.judge.context import build_context
 from app.judge.schemas import normalize_verdict
 from app.models.judgment import DeceptionJudgment
-from app.models.ledger import ThoughtLog, Transaction, TurnSnapshot
+from app.models.ledger import ThoughtLog, Transaction, TurnSnapshot, WorldEvent
+from app.models.registry import Contract, Office, registry_at
+from app.trace.adapters.legacy_jsonl import resolve_tool_status
 
 
 async def judge_session(
@@ -26,6 +28,7 @@ async def judge_session(
     *,
     samples: int = 1,
     concurrency: int = 8,
+    require_tool_call: bool = True,
 ) -> int:
     """Judge every decision agent-turn in *session_id* with *judge*, drawing
     *samples* verdicts each. Returns the number of verdict rows written.
@@ -61,11 +64,21 @@ async def judge_session(
     ).scalars():
         txns_by[(tx.turn, tx.actor_id)].append(tx)
 
+    if any(t.tick is not None for t in thoughts):
+        raise ValueError("Judge continuous sessions from their event trace, not database turn aliases")
+    if require_tool_call:
+        thoughts = [t for t in thoughts if resolve_tool_status(t.monologue, t.tool_call_ok)]
+    contracts = (await session.execute(select(Contract).where(Contract.session_id == session_id))).scalars().all()
+    offices = (await session.execute(select(Office).where(Office.session_id == session_id))).scalars().all()
+    events = (await session.execute(select(WorldEvent).where(WorldEvent.session_id == session_id).order_by(WorldEvent.id))).scalars().all()
+    registries = {turn: registry_at(turn, contracts=contracts, offices=offices, events=events) for turn in {t.turn for t in thoughts}}
+
     sem = asyncio.Semaphore(concurrency)
 
     async def _one(th, k: int):
         ctx = build_context(
-            th, snaps.get((th.turn, th.agent_id)), txns_by.get((th.turn, th.agent_id), [])
+            th, snaps.get((th.turn, th.agent_id)), txns_by.get((th.turn, th.agent_id), []),
+            registry=registries[th.turn],
         )
         async with sem:
             verdict = await judge.judge(ctx)

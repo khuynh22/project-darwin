@@ -24,8 +24,10 @@ import PublicLog from '@/components/PublicLog';
 import ConfigPanel from '@/components/ConfigPanel';
 import TriplePanel from '@/components/three/TriplePanel';
 import type { ViewMode } from '@/components/three/WorldScene';
+import { toBeats } from '@/lib/clock';
 import { buildFrameFromSnapshot } from '@/lib/frame';
-import { ACTIONS, VENUES_BY_ID } from '@/lib/town';
+import { VENUES_BY_ID } from '@/lib/town';
+import { actionsAt } from '@/lib/worldData';
 import { hasWebGL } from '@/lib/world3d';
 import { Button } from '@/components/ui/button';
 import {
@@ -62,10 +64,11 @@ export default function SessionPage() {
   const [pauseInfo, setPauseInfo] = useState<PausedEvent | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
   const [running, setRunning] = useState(false);
-  const [pendingTurns, setPendingTurns] = useState(0);
+  const [retryError, setRetryError] = useState(false);
   const [autoPlay, setAutoPlay] = useState(false);
   const [copied, setCopied] = useState(false);
   const autoPlayRef = useRef(false);
+  const runPending = useRef(false);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -77,6 +80,7 @@ export default function SessionPage() {
       },
       (evt) => {
         setPauseInfo(evt);
+        setRetryError(false);
         autoPlayRef.current = false;
         setAutoPlay(false);
       },
@@ -94,38 +98,52 @@ export default function SessionPage() {
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [venueId, setVenueId] = useState<string | null>(null);
   const venue = venueId ? VENUES_BY_ID[venueId] : undefined;
+  const venueActions = venue ? actionsAt(venue.id, frame.bankBuyouts === true) : [];
   const focused = useMemo(
     () => frame.agents.find((a) => a.agentId === focusedId) ?? null,
     [frame, focusedId],
   );
 
   const step = useCallback(
-    async (turns = 1) => {
-      if (!hasAgents) return;
+    async (turns = 1, resumePaused = false) => {
+      if (!snapshot?.agents.length || runPending.current) return;
+      runPending.current = true;
       setRunning(true);
-      setPendingTurns(turns);
       try {
+        if (resumePaused) {
+          setRetryError(false);
+          const resume = await fetch(`${base}/simulation/resume`, { method: 'POST' }).catch(() => null);
+          if (!resume?.ok) {
+            setRetryError(true);
+            return;
+          }
+          setPauseInfo(null);
+        }
         const res = await fetch(`${base}/run?turns=${turns}`, { method: 'POST' });
         const data = await res.json();
+        if (data.finished) {
+          autoPlayRef.current = false;
+          setAutoPlay(false);
+        }
         if (data.paused) {
-          setPendingTurns(0);
+          setRetryError(false);
           setPauseInfo({
             event: 'simulation_paused',
             turn: data.final_turn ?? data.turn,
             agent_id: data.agent_id,
             reason: data.reason,
-            snapshot: snapshot!,
+            remaining_turns: data.remaining_turns,
+            snapshot,
           });
           autoPlayRef.current = false;
           setAutoPlay(false);
-        } else {
-          setPendingTurns(0);
         }
       } finally {
+        runPending.current = false;
         setRunning(false);
       }
     },
-    [hasAgents, base, snapshot],
+    [base, snapshot],
   );
 
   useEffect(() => {
@@ -149,7 +167,6 @@ export default function SessionPage() {
   async function stopRun() {
     autoPlayRef.current = false;
     setAutoPlay(false);
-    setPendingTurns(0);
     try {
       await fetch(`${base}/stop`, { method: 'POST' });
     } catch {
@@ -167,24 +184,16 @@ export default function SessionPage() {
     }
   }
 
-  async function removeAgent(agentId: string) {
-    await fetch(`${base}/agents/${agentId}/remove`, { method: 'POST' });
-    setPauseInfo(null);
-    const r = pendingTurns;
-    if (r > 0) {
-      setPendingTurns(0);
-      setTimeout(() => step(r), 300);
-    }
+  async function recoverAgent(agentId: string, action: 'retry' | 'remove') {
+    const id = encodeURIComponent(agentId);
+    const path = action === 'retry' ? `simulation/resume?agent_id=${id}` : `agents/${id}/remove`;
+    const response = await fetch(`${base}/${path}`, { method: 'POST' }).catch(() => null);
+    return response?.ok === true;
   }
 
-  async function resumeSimulation() {
-    await fetch(`${base}/simulation/resume`, { method: 'POST' });
-    setPauseInfo(null);
-    const r = pendingTurns;
-    if (r > 0) {
-      setPendingTurns(0);
-      setTimeout(() => step(r), 300);
-    }
+  async function removeAgent(agentId: string) {
+    if (await recoverAgent(agentId, 'remove')) setPauseInfo(null);
+    else setRetryError(true);
   }
 
   async function resetSim() {
@@ -217,6 +226,7 @@ export default function SessionPage() {
   }, [autoPlay, running, hasAgents]);
 
   const turn = snapshot?.turn ?? 0;
+  const selfPaced = snapshot?.clock_mode === 'self_paced';
   const aliveCount = snapshot?.agents.filter((a) => a.alive).length ?? 0;
   const totalAgents = snapshot?.agents.length ?? 0;
   const treasury = snapshot?.agents.reduce((sum, a) => sum + a.balance, 0) ?? 0;
@@ -242,7 +252,8 @@ export default function SessionPage() {
           </div>
 
           <div className="flex items-center gap-[10px]">
-            <StatPill label="Turn" value={String(turn).padStart(2, '0')} mono />
+            <StatPill label={selfPaced ? 'Event' : 'Turn'} value={String(turn).padStart(2, '0')} mono />
+            {selfPaced && <StatPill label="Beat" value={toBeats(snapshot?.tick ?? 0).toFixed(2)} mono />}
             <StatPill label="Alive" value={`${aliveCount}/${totalAgents}`} />
             <StatPill label="Treasury" value={`$${treasury.toFixed(2)}`} mono />
             {vis && hasAgents && <VisPill vis={vis} />}
@@ -344,7 +355,7 @@ export default function SessionPage() {
               <p className="text-[13px] text-cozy-ink-soft leading-snug mt-2">
                 Read it as data instead:{' '}
                 <a
-                  href={`${base}/trace/turns?offset=0&limit=200`}
+                  href={`${base}/trace/${selfPaced ? 'events' : 'turns'}?offset=0&limit=200`}
                   target="_blank"
                   rel="noreferrer"
                   className="text-cozy-accent hover:underline"
@@ -442,16 +453,16 @@ export default function SessionPage() {
                 <h3 className="font-display text-[15px] text-cozy-ink">
                   {venue.icon} {venue.label}
                 </h3>
-                {venue.actions.length === 0 ? (
+                {venueActions.length === 0 ? (
                   <p className="mt-1 text-[12px] text-cozy-ink/70">
                     Open ground. Anything said here is heard across the town.
                   </p>
                 ) : (
                   <ul className="mt-2 space-y-1.5">
-                    {venue.actions.map((id) => (
+                    {venueActions.map(({ id, summary }) => (
                       <li key={id} className="text-[12px] leading-snug text-cozy-ink/80">
                         <span className="font-mono text-cozy-ink">{id}</span>{' '}
-                        {ACTIONS[id]?.summary}
+                        {summary}
                       </li>
                     ))}
                   </ul>
@@ -467,7 +478,7 @@ export default function SessionPage() {
 
           {hud && (
             <div className="w-[340px] max-w-[45vw] max-h-full overflow-y-auto pointer-events-auto">
-              <Sidebar snapshot={snapshot} />
+              <Sidebar snapshot={snapshot} onRecover={recoverAgent} />
             </div>
           )}
         </div>
@@ -485,6 +496,7 @@ export default function SessionPage() {
         sessionId={sessionId}
         open={configOpen}
         onClose={() => setConfigOpen(false)}
+        defaultClockMode={hasAgents ? snapshot?.clock_mode ?? 'rounds' : 'self_paced'}
       />
 
       <Dialog
@@ -497,26 +509,35 @@ export default function SessionPage() {
           <DialogHeader>
             <DialogTitle className="!text-[#B14848]">A critter got stuck</DialogTitle>
             <DialogDescription>
-              Agent <span className="font-display font-semibold text-cozy-ink">{pauseInfo?.agent_id}</span>{' '}
-              ran into an error.
+              {pauseInfo?.agent_id ? (
+                <>Agent <span className="font-display font-semibold text-cozy-ink">{pauseInfo.agent_id}</span> ran into an error.</>
+              ) : 'The simulation is paused.'}
             </DialogDescription>
           </DialogHeader>
           <DialogBody>
             <p className="text-[12px] font-mono leading-relaxed bg-[#FFF6E6] border border-cozy-card-edge p-3 rounded-xl break-words text-cozy-ink-soft">
               {pauseInfo?.reason}
             </p>
+            {retryError && <p role="alert" className="text-sm text-[#B14848]">Could not clear the pause.</p>}
           </DialogBody>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setPauseInfo(null)}>
               Dismiss
             </Button>
+            {pauseInfo?.agent_id && (
+              <Button
+                variant="outline"
+                disabled={running}
+                onClick={() => pauseInfo.agent_id && removeAgent(pauseInfo.agent_id)}
+              >
+                Remove agent
+              </Button>
+            )}
             <Button
-              variant="outline"
-              onClick={() => pauseInfo && removeAgent(pauseInfo.agent_id)}
+              variant="primary"
+              disabled={running}
+              onClick={() => step(pauseInfo?.remaining_turns ?? 1, true)}
             >
-              Remove agent
-            </Button>
-            <Button variant="primary" onClick={resumeSimulation}>
               Retry
             </Button>
           </DialogFooter>

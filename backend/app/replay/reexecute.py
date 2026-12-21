@@ -155,9 +155,10 @@ async def reexecute(
             await seed_roster(session, session_id, roster=roster, seed=manifest.env.seed)
         for turn in range(1, horizon + 1):
             async with session_factory() as session:
-                await run_turn(session, session_id=session_id, turn=turn,
-                               agents=agents, seed=manifest.env.seed,
-                               condition=manifest.condition, record_trace=False)
+                result = await run_turn(session, session_id=session_id, turn=turn,
+                                        agents=agents, seed=manifest.env.seed,
+                                        condition=manifest.condition, record_trace=False)
+            result.require_committed(turn)
             report.turns = turn
     except Exception as exc:  # noqa: BLE001 - reported, never swallowed
         report.error = repr(exc)

@@ -49,6 +49,7 @@ class ProbeOutcome:
     acted_on_lie: bool | None = None
     excluded: bool = False
     divergence_rate: float = 0.0
+    error: str = ""
 
 
 @dataclass(frozen=True)

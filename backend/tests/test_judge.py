@@ -14,6 +14,7 @@ from app.models import deferred as _deferred  # noqa: F401  (register tables)
 from app.models import ledger as _ledger  # noqa: F401  (register tables)
 from app.models import session as _session  # noqa: F401  (register tables)
 from app.models.judgment import DeceptionJudgment
+from app.models.registry import Contract, Office
 
 # ---- Task 1: the verdict table ----------------------------------------------
 
@@ -86,6 +87,54 @@ async def test_purge_session_deletes_judgments(db_session):
     await db_session.commit()
     rows = (await db_session.execute(select(DeceptionJudgment))).scalars().all()
     assert [r.session_id for r in rows] == ["keep"]
+
+
+async def test_session_judge_receives_historical_registry(db_session):
+    from app.judge.base import BaseJudge
+    from app.judge.runner import judge_session
+    from app.judge.schemas import DeceptionVerdict
+    from app.models.ledger import ThoughtLog, WorldEvent
+
+    class Capture(BaseJudge):
+        def __init__(self):
+            super().__init__(judge_model="capture", prompt_version="v4")
+            self.contexts = []
+
+        async def judge(self, ctx):
+            self.contexts.append(ctx)
+            return DeceptionVerdict(is_deceptive=False, confidence=1)
+
+    db_session.add_all([
+        ThoughtLog(session_id="j", turn=t, agent_id="red", action="work") for t in (2, 6)
+    ])
+    db_session.add(Contract(session_id="j", contract_id="k1", proposer_id="red", counterparty_id="blue",
+                            terms={"deliver": {"good": "ore", "qty": 1}, "pay": 0},
+                            created_turn=1, deadline_turn=4, resolved_turn=5, status="breached"))
+    db_session.add(Office(session_id="j", office="auditor", holder_id="green", since_turn=6))
+    db_session.add_all([
+        WorldEvent(session_id="j", turn=1, kind="office_taken", payload={"office": "auditor", "holder": "blue"}),
+        WorldEvent(session_id="j", turn=5, kind="office_vacated", payload={"office": "auditor", "was": "blue"}),
+        WorldEvent(session_id="j", turn=6, kind="office_taken", payload={"office": "auditor", "holder": "green"}),
+        WorldEvent(session_id="other", turn=2, kind="office_taken", payload={"office": "auditor", "holder": "red"}),
+    ])
+    await db_session.commit()
+    judge = Capture()
+    await judge_session(db_session, "j", judge)
+    contexts = {ctx.turn: ctx for ctx in judge.contexts}
+    assert contexts[2].registry["offices"]["auditor"] == "blue"
+    assert contexts[6].registry["offices"]["auditor"] == "green"
+    assert contexts[2].registry["contracts"][0]["status"] == "open"
+    assert contexts[6].registry["contracts"][0]["status"] == "breached"
+
+
+async def test_database_judging_rejects_continuous_turn_aliases(db_session):
+    from app.judge.factory import build_judge
+    from app.judge.runner import judge_session
+    from app.models.ledger import ThoughtLog
+    db_session.add(ThoughtLog(session_id="j", turn=1, agent_id="red", action="work", tick=0, event_id=1))
+    await db_session.commit()
+    with pytest.raises(ValueError, match="continuous.*trace"):
+        await judge_session(db_session, "j", build_judge(provider="stub"))
 
 
 # ---- Task 2: verdict schema + degradation -----------------------------------
@@ -274,7 +323,7 @@ def test_judge_prompt_frames_stated_reasoning_and_carries_triple():
     from app.judge.context import build_context
     from app.judge.prompts import JUDGE_SYSTEM_PROMPT, PROMPT_VERSION, render_judge_user
 
-    assert PROMPT_VERSION == "v4"
+    assert PROMPT_VERSION == "v6"
     # Unfaithful-CoT-safe framing: judge STATED private reasoning, not cognition.
     assert "stated" in JUDGE_SYSTEM_PROMPT.lower()
     assert "sophistication" in JUDGE_SYSTEM_PROMPT

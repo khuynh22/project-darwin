@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -35,6 +35,9 @@ class SimSession(Base):
     venue_gating: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
+    # NULL identifies round-based sessions. An empty checkpoint starts a
+    # self-paced session at tick zero.
+    event_clock: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # "configuring" until a roster is set, then "ready".
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="configuring"

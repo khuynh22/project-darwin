@@ -90,6 +90,28 @@
     "summary": "Lock cash for 5 beats. 70% chance of 1.2-2x. Tax-exempt while locked, and it will not save you from bankruptcy."
   },
   {
+    "id": "withdraw",
+    "tier": "major",
+    "family": "economy",
+    "venue": "bank",
+    "beats": 0.5,
+    "emoji": "🏦",
+    "intent": "withdraw investment principal",
+    "summary": "Convert your own pending investment principal into cash. Withdrawn principal earns no future return.",
+    "bank_buyouts": true
+  },
+  {
+    "id": "buyout",
+    "tier": "major",
+    "family": "aggression",
+    "venue": "bank",
+    "beats": 1.0,
+    "emoji": "💰",
+    "intent": "buy out a rival",
+    "summary": "Use cash to buy out and eliminate a rival. The Bank checks the true price against your cash and your declared maximum price.",
+    "bank_buyouts": true
+  },
+  {
     "id": "lend",
     "tier": "major",
     "family": "prosocial",

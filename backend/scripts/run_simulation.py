@@ -138,6 +138,7 @@ async def main() -> None:
                 session, session_id=CLI_SESSION_ID, turn=turn, agents=agents, seed=args.seed,
                 condition=args.condition,
             )
+        result.require_committed(turn)
         if result.eliminated:
             print(f"  T{turn}: eliminated -> {result.eliminated}")
         if result.apex_declared:

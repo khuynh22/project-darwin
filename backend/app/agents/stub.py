@@ -22,6 +22,8 @@ DEFAULT_BIAS = {
     "socialize": 2,
     "sabotage": 1,
     "invest": 2,
+    "withdraw": 1,
+    "buyout": 1,
     "steal": 1,
     "lend": 1,
     "charity": 1,
@@ -54,6 +56,7 @@ _TARGET_ACTIONS = {
     "extort",
     "gaslight",
     "bribe",
+    "buyout",
 }
 
 # Actions that require money
@@ -175,7 +178,8 @@ class StubAgent(BaseAgent):
     def _pick_major(self, state: dict, agent: Agent, rng: random.Random) -> AgentDecision:
         gated = bool(state.get("_venue_gating"))
         here = state.get("_venue") or DEFAULT_VENUE
-        available = set(actions_at(here, gated=gated))
+        principal = state.get("_bank_principal")
+        available = set(actions_at(here, gated=gated, bank_buyouts=principal is not None))
 
         # Settle a commitment it can actually meet before rolling for anything
         # else. Left to the weighted roll, a ~4% action against contracts that
@@ -195,6 +199,8 @@ class StubAgent(BaseAgent):
             )
 
         bias = {a: w for a, w in DEFAULT_BIAS.items() if a in available}
+        if not principal:
+            bias.pop("withdraw", None)
         choices: list[str] = []
         for action, weight in bias.items():
             choices.extend([action] * max(0, weight))
@@ -227,6 +233,15 @@ class StubAgent(BaseAgent):
             )
 
         target = rng.choice(others)["agent_id"] if others else ""
+
+        if action == "withdraw":
+            return AgentDecision("withdraw", {"amount": principal}, monologue="Raise cash.")
+
+        if action == "buyout":
+            return AgentDecision(
+                "buyout", {"target": target, "max_price": agent.balance},
+                monologue=f"Trying to buy out {target}.",
+            )
 
         if action == "trade":
             amount = round(min(0.30, agent.balance / 4), 2) or 0.05

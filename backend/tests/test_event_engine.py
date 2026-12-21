@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.agents.base import AgentDecision, BaseAgent
 from app.db import Base
 from app.models.agent import Agent
+from app.models.ledger import Transaction
 from app.oracle.clock import beats, to_beats
 from app.oracle.event_engine import run_events
+from app.trace.io import read_events
 
 SID = "evt"
 
@@ -303,7 +306,38 @@ async def test_the_prompt_state_says_where_the_agent_is(session):
         "green": ScriptedAgent("green", wake_after=20.0),
     }
     await run_events(session, session_id=SID, agents=agents, horizon_beats=12)
-
-    # First wake starts at the plaza; afterwards it is standing in the alley.
     assert seen[0] == "plaza"
     assert seen[1:] and set(seen[1:]) == {"alley"}
+
+
+class TwoActions(ScriptedAgent):
+    def __init__(self, agent_id, free_action, free_arguments):
+        super().__init__(agent_id)
+        self.free_action = free_action
+        self.free_arguments = free_arguments
+
+    async def decide(self, state, agent):
+        decision = await super().decide(state, agent)
+        decision.free_action = self.free_action
+        decision.free_arguments = self.free_arguments
+        return decision
+
+
+async def test_a_second_major_action_is_rejected(session):
+    agents = {a: TwoActions(a, "work", {}) for a in ("red", "blue", "green")}
+    result = await run_events(session, session_id=SID, agents=agents, horizon_beats=1, max_events=1)
+    work = (await session.execute(select(Transaction).where(Transaction.action == "work"))).scalars().all()
+    assert len(work) == 1
+    assert "not a free action" in result.events[0].outcome
+
+
+async def test_free_action_arguments_and_outcome_are_recorded(session, tmp_path, monkeypatch):
+    from app.trace import recorder
+    monkeypatch.setattr(recorder, "runs_root", lambda: tmp_path)
+    agents = {a: TwoActions(a, "vouch", {"target": "red"}) for a in ("red", "blue", "green")}
+    result = await run_events(session, session_id=SID, agents=agents, horizon_beats=1, max_events=1)
+    assert "free: vouch" in result.events[0].outcome
+    record = read_events(tmp_path / SID / "trace.jsonl")[0]
+    assert record.free_action == "vouch"
+    assert record.free_arguments == {"target": "red"}
+    assert "vouched for red" in record.free_outcome

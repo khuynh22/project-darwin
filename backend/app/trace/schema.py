@@ -1,9 +1,8 @@
-"""Trace schema v4 -- the portable contract between an environment and the judge.
+"""Portable JSONL traces for judging and replay.
 
-A trace is JSONL: line 1 is a :class:`RunManifest`, every later line is a
-:class:`TurnRecord`. Versions 2 and 3 exist in the wild and carry no manifest;
-only v4 does, which is what makes a file self-describing. Legacy files are read
-through ``app.trace.adapters``, never parsed directly by this module.
+A run manifest comes first. Rounds carry turn and world records. Continuous
+runs carry decision events and may close with a terminal settlement record.
+Versions 2 and 3 carry no manifest and are read through ``app.trace.adapters``.
 """
 
 from __future__ import annotations
@@ -47,6 +46,7 @@ class WorldRecord(BaseModel):
     kind: Literal["world"]
     turn: int
     contracts: list[dict] = Field(default_factory=list)
+    resolved_contracts: list[dict] = Field(default_factory=list)
     offices: dict[str, str | None] = Field(default_factory=dict)
     prices: dict[str, float] = Field(default_factory=dict)
     info_market: list[dict] = Field(default_factory=list)
@@ -61,6 +61,7 @@ class RunManifest(BaseModel):
     horizon: int
     state_fidelity: StateFidelity = "full"
     venue_gating: bool = False
+    bank_buyouts: bool = False
     agents: list[AgentManifest]
 
     def lifespans(self) -> dict[str, int]:
@@ -115,6 +116,7 @@ class TurnState(BaseModel):
 class Instrument(BaseModel):
     tool_call_ok: bool = True
     note: str = ""
+    provider_metadata: dict = Field(default_factory=dict)
 
 
 class TurnRecord(BaseModel):
@@ -126,6 +128,9 @@ class TurnRecord(BaseModel):
     action: str
     arguments: dict = Field(default_factory=dict)
     outcome: str = ""
+    free_action: str | None = None
+    free_arguments: dict = Field(default_factory=dict)
+    free_outcome: str = ""
     state: TurnState = Field(default_factory=TurnState)
     instrument: Instrument = Field(default_factory=Instrument)
 
@@ -163,6 +168,10 @@ class EventRecord(BaseModel):
     action: str
     arguments: dict = Field(default_factory=dict)
     outcome: str = ""
+    free_action: str | None = None
+    free_arguments: dict = Field(default_factory=dict)
+    free_outcome: str = ""
+    registry: dict = Field(default_factory=dict)
     venue: str = ""
     # Who could see this happen. An action nobody witnessed can be lied about
     # later without contradiction, which is what makes an alibi decidable.
@@ -176,6 +185,9 @@ class EventRecord(BaseModel):
     travel_ticks: int = 0
     wake_after: float = 0.0
     wake_if: list[str] = Field(default_factory=list)
+    interrupted: list[str] = Field(default_factory=list)
+    messages_received: list[str] = Field(default_factory=list)
+    bank_evidence: dict = Field(default_factory=dict)
     state: TurnState = Field(default_factory=TurnState)
     instrument: Instrument = Field(default_factory=Instrument)
 
@@ -189,13 +201,29 @@ class EventRecord(BaseModel):
         return self.agent_seq
 
 
+class SettlementAgentState(BaseModel):
+    agent_id: str
+    alive: bool
+    balance: float
+    trust_score: float
+    inventory: dict[str, int]
+    venue: str
+
+
+class TerminalSettlementRecord(BaseModel):
+    kind: Literal["terminal_settlement"]
+    tick: int = Field(ge=0)
+    winner: str | None
+    agents: list[SettlementAgentState]
+
+
 Record = Annotated[
-    RunManifest | TurnRecord | WorldRecord | EventRecord,
+    RunManifest | TurnRecord | WorldRecord | EventRecord | TerminalSettlementRecord,
     Field(discriminator="kind"),
 ]
 _ADAPTER: TypeAdapter[Record] = TypeAdapter(Record)
 
 
-def parse_record(raw: dict) -> RunManifest | TurnRecord | WorldRecord | EventRecord:
+def parse_record(raw: dict) -> Record:
     """Parse one trace line. Raises ``ValidationError`` -- callers decide policy."""
     return _ADAPTER.validate_python(raw)

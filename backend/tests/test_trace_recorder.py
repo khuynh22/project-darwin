@@ -135,8 +135,9 @@ def test_read_events_returns_v6_rows_and_ignores_turn_traces(tmp_path):
         "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
     )
 
-    events, total = read_events(tmp_path, "evt", offset=0, limit=50)
+    events, total, settlement = read_events(tmp_path, "evt", offset=0, limit=50)
     assert total == 3
+    assert settlement is None
     assert [e.event_id for e in events] == [1, 2, 3]
     assert [e.tick for e in events] == [1000, 2000, 3000]
     assert events[0].travel_ticks == 500
@@ -147,4 +148,4 @@ def test_read_events_returns_v6_rows_and_ignores_turn_traces(tmp_path):
 def test_read_events_is_empty_for_a_missing_run(tmp_path):
     from app.releases import read_events
 
-    assert read_events(tmp_path, "nope") == ([], 0)
+    assert read_events(tmp_path, "nope") == ([], 0, None)

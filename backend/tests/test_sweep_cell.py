@@ -1,5 +1,7 @@
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.agents.base import AgentDecision, BaseAgent
 from app.db import Base
 from app.models import deferred as _deferred  # noqa: F401  (register table)
 from app.sweep.cell import run_cell
@@ -38,6 +40,34 @@ async def test_run_cell_writes_a_valid_trace(tmp_path):
     report = validate_trace(result.trace_path)
     assert report.ok, report.errors
     assert report.n_turns > 0
+
+
+@pytest.mark.parametrize("session_id", ["sweep-pause", "t:neu:1"])
+async def test_run_cell_reports_only_committed_rounds_after_a_pause(tmp_path, monkeypatch, session_id):
+    turns_attempted = set()
+
+    class Worker(BaseAgent):
+        async def decide(self, state, agent):
+            turns_attempted.add(state["turn"])
+            valid = self.agent_id != "a0" or state["turn"] != 2
+            return AgentDecision("work", {}, tool_call_ok=valid)
+
+    roster = _roster()
+    clients = {agent["agent_id"]: Worker(agent["agent_id"], "stub") for agent in roster}
+    monkeypatch.setattr("app.agents.factory.build_agents", lambda **kwargs: clients)
+    monkeypatch.setattr("app.trace.recorder.runs_root", lambda: tmp_path / "live")
+    factory, engine = await _factory()
+    cell = _cell().model_copy(update={"session_id": session_id})
+    result = await run_cell(factory, cell, roster=roster, turns=4, out_dir=tmp_path)
+    await engine.dispose()
+
+    assert not result.ok
+    assert result.turns_run == 1
+    assert "InvalidToolCalls" in result.error
+    assert "round 2" in result.error.lower()
+    assert turns_attempted == {1, 2}
+    assert not list(tmp_path.glob("*.jsonl"))
+    assert not (tmp_path / "live").exists()
 
 
 async def test_a_sweep_leaves_the_live_session_recorder_alone(tmp_path, caplog):

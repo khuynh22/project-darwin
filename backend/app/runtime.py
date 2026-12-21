@@ -27,12 +27,20 @@ class SessionRegistry:
 
     def __init__(self) -> None:
         self._sessions: dict[str, SessionRuntime] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._generations: dict[str, int] = {}
         self._load_lock = asyncio.Lock()
 
+    def lock_for(self, session_id: str) -> asyncio.Lock:
+        return self._locks.setdefault(session_id, asyncio.Lock())
+
     def put(self, runtime: SessionRuntime) -> None:
+        self._generations[runtime.session_id] = self._generations.get(runtime.session_id, 0) + 1
+        runtime.lock = self.lock_for(runtime.session_id)
         self._sessions[runtime.session_id] = runtime
 
     def forget(self, session_id: str) -> None:
+        self._generations[session_id] = self._generations.get(session_id, 0) + 1
         self._sessions.pop(session_id, None)
 
     async def get_or_load(self, session_id: str) -> SessionRuntime | None:
@@ -45,9 +53,12 @@ class SessionRegistry:
             rt = self._sessions.get(session_id)
             if rt is not None:
                 return rt
+            generation = self._generations.get(session_id, 0)
             rt = await self._load_from_db(session_id)
+            if self._generations.get(session_id, 0) != generation:
+                return self._sessions.get(session_id)
             if rt is not None:
-                self._sessions[session_id] = rt
+                self.put(rt)
             return rt
 
     async def _load_from_db(self, session_id: str) -> SessionRuntime | None:

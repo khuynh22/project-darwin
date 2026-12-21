@@ -18,9 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import ENV_VERSION
 from app.models.agent import Agent
 from app.models.deferred import DeferredAction
-from app.models.ledger import ThoughtLog, TurnSnapshot
-from app.models.registry import Contract, Office
-from app.trace.adapters.legacy_jsonl import is_fallback
+from app.models.ledger import ThoughtLog, TurnSnapshot, WorldEvent
+from app.models.registry import Contract, Office, registry_at
+from app.oracle.world_data import ACTIONS, BANK_BUYOUT_ACTIONS
+from app.trace.adapters.legacy_jsonl import resolve_tool_status
 from app.trace.schema import (
     TRACE_SCHEMA_VERSION,
     AgentManifest,
@@ -42,6 +43,7 @@ def build_turn(
     deferred: Sequence[DeferredAction],
     contracts: Sequence[Contract],
     offices: Sequence[Office],
+    events: Sequence[WorldEvent] = (),
 ) -> tuple[list[TurnRecord], WorldRecord]:
     """One turn's records, from rows that may span the whole session.
 
@@ -63,19 +65,27 @@ def build_turn(
             action=t.action or "",
             arguments=t.arguments or {},
             outcome=t.outcome or "",
+            free_action=(t.decision_metadata or {}).get("free_action"),
+            free_arguments=(t.decision_metadata or {}).get("free_arguments", {}),
+            free_outcome=(t.decision_metadata or {}).get("free_outcome", ""),
             state=_state(
                 snaps.get(t.agent_id), alive, _deferred_at(deferred, turn, t.agent_id)
             ),
-            instrument=Instrument(tool_call_ok=not is_fallback(t.monologue)),
+            instrument=Instrument(
+                tool_call_ok=resolve_tool_status(t.monologue, t.tool_call_ok),
+                provider_metadata=(t.decision_metadata or {}).get("provider", {}),
+            ),
         )
         for t in at_turn
     ]
 
+    registry = registry_at(turn, contracts=contracts, offices=offices, events=events)
     world = WorldRecord(
         kind="world",
         turn=turn,
         contracts=_open_at(contracts, turn),
-        offices={o.office: o.holder_id for o in offices},
+        offices=registry["offices"],
+        resolved_contracts=[c for c in registry["contracts"] if c["status"] != "open"],
     )
     return records, world
 
@@ -116,6 +126,9 @@ async def export_session(
     offices = (
         await session.execute(select(Office).where(Office.session_id == session_id))
     ).scalars().all()
+    events = (
+        await session.execute(select(WorldEvent).where(WorldEvent.session_id == session_id).order_by(WorldEvent.id))
+    ).scalars().all()
 
     records: list[TurnRecord] = []
     world: list[WorldRecord] = []
@@ -127,6 +140,7 @@ async def export_session(
             deferred=deferred_rows,
             contracts=contracts,
             offices=offices,
+            events=events,
         )
         records.extend(turn_records)
         world.append(turn_world)
@@ -140,7 +154,8 @@ async def export_session(
         kind="run",
         schema_version=TRACE_SCHEMA_VERSION,
         run_id=run_id or session_id,
-        env=EnvManifest(name="darwin", version=ENV_VERSION, seed=seed, actions=20),
+        env=EnvManifest(name="darwin", version=ENV_VERSION, seed=seed,
+                        actions=len(ACTIONS.keys() - BANK_BUYOUT_ACTIONS)),
         condition=condition,
         horizon=horizon,
         state_fidelity="full",

@@ -159,4 +159,4 @@ async def test_the_exported_trace_says_where_each_agent_stood(tmp_path):
 def test_env_version_is_current():
     from app.config import ENV_VERSION
 
-    assert ENV_VERSION == "darwin-3.0"
+    assert ENV_VERSION == "darwin-3.7"

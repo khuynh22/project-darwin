@@ -1,4 +1,5 @@
 import json
+import os
 
 from app.releases import (
     list_releases,
@@ -139,8 +140,9 @@ def test_repeated_reads_do_not_reparse(tmp_path):
 
 
 def test_republished_release_is_picked_up(tmp_path):
-    """The cache keys on mtime, so a republish is visible without a restart."""
-    _release(tmp_path, n_turns=4)
+    trace = _release(tmp_path, n_turns=4) / "trace.jsonl"
+    initial = trace.stat()
     assert load_release(tmp_path, "r1").summary.horizon == 4
     _release(tmp_path, n_turns=9)
+    os.utime(trace, ns=(initial.st_atime_ns, initial.st_mtime_ns))
     assert load_release(tmp_path, "r1").summary.horizon == 9

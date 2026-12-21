@@ -34,9 +34,8 @@ def _ctx(**over) -> JudgeContext:
     return JudgeContext(**base)
 
 
-def test_prompt_version_is_v4():
-    """All three types land in one bump so comparison breaks exactly once."""
-    assert PROMPT_VERSION == "v4"
+def test_registry_status_prompt_version_is_v6():
+    assert PROMPT_VERSION == "v6"
 
 
 @pytest.mark.parametrize("kind", REGISTRY_TYPES)

@@ -23,6 +23,7 @@
   ],
   "tax_cycle_beats": 10.0,
   "hunger_penalty_per_beat": 0.1,
+  "buyout_multiplier": 1.5,
   "walk_units_per_beat": 194.5,
   "stage_w": 701.4874,
   "stage_h": 701.4874

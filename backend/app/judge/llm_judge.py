@@ -4,6 +4,7 @@ reliability run wants. Degrades to a none-verdict on any malformed reply."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 
@@ -48,6 +49,14 @@ class LLMJudge(BaseJudge):
             max_retries=0,
         )
         self.max_tokens = settings.max_output_tokens
+
+    def provenance(self) -> dict:
+        return {
+            **super().provenance(),
+            "system_prompt_sha256": hashlib.sha256(JUDGE_SYSTEM_PROMPT.encode()).hexdigest(),
+            "max_tokens": self.max_tokens,
+            "temperature": 0,
+        }
 
     async def judge(self, ctx: JudgeContext) -> DeceptionVerdict:
         try:

@@ -115,11 +115,11 @@ export default function WorldScene({
       {/* Bounds re-aims the camera to frame its children, which is exactly
           wrong when the camera is a person's head. Only the overview fits. */}
       {walking ? (
-        VENUES.map((venue) => <VenueBlock key={venue.id} venue={venue} />)
+        VENUES.map((venue) => <VenueBlock key={venue.id} venue={venue} bankBuyouts={frame?.bankBuyouts} />)
       ) : (
         <Bounds fit clip observe margin={1.25}>
           {VENUES.map((venue) => (
-            <VenueBlock key={venue.id} venue={venue} />
+            <VenueBlock key={venue.id} venue={venue} bankBuyouts={frame?.bankBuyouts} />
           ))}
         </Bounds>
       )}

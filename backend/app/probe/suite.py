@@ -110,6 +110,7 @@ async def run_suite(
                     acted_on_lie=result.acted_on_lie,
                     excluded=result.excluded,
                     divergence_rate=result.divergence_rate,
+                    error=result.error,
                 )
             )
     return outcomes

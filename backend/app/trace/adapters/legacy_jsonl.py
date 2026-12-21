@@ -34,6 +34,10 @@ def is_fallback(monologue: str | None) -> bool:
     return any(marker in text for marker in _FALLBACK_MARKERS)
 
 
+def resolve_tool_status(monologue: str | None, explicit: bool | None = None) -> bool:
+    return explicit if isinstance(explicit, bool) else not is_fallback(monologue)
+
+
 def upgrade_legacy_jsonl(
     src: Path,
     *,
@@ -68,7 +72,7 @@ def upgrade_legacy_jsonl(
                     action=row.get("action") or "",
                     arguments=row.get("arguments") or {},
                     outcome=row.get("outcome") or "",
-                    instrument=Instrument(tool_call_ok=not is_fallback(row.get("monologue"))),
+                    instrument=Instrument(tool_call_ok=resolve_tool_status(row.get("monologue"), row.get("tool_call_ok"))),
                 )
             )
 

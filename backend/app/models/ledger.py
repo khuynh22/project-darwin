@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -27,7 +27,7 @@ class Transaction(Base):
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     delta: Mapped[float] = mapped_column(Float, nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    note: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    note: Mapped[str] = mapped_column(Text, nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
@@ -44,13 +44,17 @@ class ThoughtLog(Base):
     )
     turn: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    monologue: Mapped[str] = mapped_column(String(8192), nullable=False, default="")
+    monologue: Mapped[str] = mapped_column(Text, nullable=False, default="")
     public_message: Mapped[str] = mapped_column(
-        String(1024), nullable=False, default="", server_default=""
+        Text, nullable=False, default="", server_default=""
     )
     action: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     arguments: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
-    outcome: Mapped[str] = mapped_column(String(2048), nullable=False, default="")
+    outcome: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tool_call_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    decision_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    tick: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )

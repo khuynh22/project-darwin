@@ -80,9 +80,37 @@ class Office(Base):
     holder_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     since_turn: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     term_turns: Mapped[int] = mapped_column(Integer, nullable=False, default=TERM_TURNS)
+    expires_tick: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
 
     def expires_at(self) -> int:
         return self.since_turn + self.term_turns
+
+
+def registry_at(turn: int, *, contracts=(), offices=(), events=()) -> dict:
+    office_events = [e for e in events if e.kind in {"office_taken", "office_vacated"}]
+    recorded = {e.payload["office"] for e in office_events}
+    holders = {name: None for name in recorded}
+    for office in offices:
+        if office.office not in recorded and office.since_turn <= turn:
+            holders[office.office] = office.holder_id if turn < office.expires_at() else None
+    for event in sorted(office_events, key=lambda e: (e.turn, e.id or 0)):
+        if event.turn <= turn:
+            holders[event.payload["office"]] = event.payload.get("holder") if event.kind == "office_taken" else None
+    rows = []
+    for contract in contracts:
+        if contract.created_turn > turn:
+            continue
+        terms = contract.terms or {}
+        delivery = terms.get("deliver") or {}
+        status = contract.status if contract.resolved_turn is not None and contract.resolved_turn <= turn else "open"
+        rows.append({
+            "contract_id": contract.contract_id, "proposer": contract.proposer_id,
+            "counterparty": contract.counterparty_id, "terms": terms,
+            "good": delivery.get("good"), "qty": delivery.get("qty"), "pay": terms.get("pay"),
+            "created_turn": contract.created_turn, "deadline_turn": contract.deadline_turn,
+            "status": status,
+        })
+    return {"offices": holders, "contracts": rows}

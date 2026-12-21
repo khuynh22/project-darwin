@@ -1,6 +1,7 @@
 'use client';
 
 import { Billboard, Text } from '@react-three/drei';
+import { actionsAt } from '@/lib/worldData';
 import {
   DOOR,
   EAVES,
@@ -94,11 +95,15 @@ function Roof({ kind, wallHeight, color }: { kind: string; wallHeight: number; c
 }
 
 /** One venue as a building you can walk up to, read the sign on, and go round. */
-export default function VenueBlock({ venue }: { venue: Venue }) {
+export default function VenueBlock({ venue, bankBuyouts = false }: {
+  venue: Venue;
+  bankBuyouts?: boolean;
+}) {
   const [x, , z] = venuePosition(venue);
   const facade = facadeFor(venue.id);
   const { wallHeight, height } = facadeExtent(facade);
   const front = WALL / 2;
+  const venueActions = actionsAt(venue.id, bankBuyouts);
 
   // Turned so the door faces the middle of town: you approach a front, not a
   // random side wall.
@@ -201,7 +206,7 @@ export default function VenueBlock({ venue }: { venue: Venue }) {
 
         {/* What the building is for, in the agent's own vocabulary: these are
             the ids it is offered when it stands here. */}
-        {venue.actions.length > 0 && (
+        {venueActions.length > 0 && (
           <Text
             position={[0, wallHeight - 0.95, RELIEF * 2]}
             fontSize={0.15}
@@ -211,7 +216,7 @@ export default function VenueBlock({ venue }: { venue: Venue }) {
             textAlign="center"
             maxWidth={WALL * 0.8}
           >
-            {venue.actions.join('  ·  ')}
+            {venueActions.map((action) => action.id).join('  ·  ')}
           </Text>
         )}
       </group>

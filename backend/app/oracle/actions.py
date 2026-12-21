@@ -3,6 +3,7 @@ reads funnel through ``_get_agent``, writes through ``_record``."""
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 
@@ -10,8 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent import Agent
+from app.models.deferred import DeferredAction
 from app.models.ledger import Transaction, WorldEvent
+from app.oracle.clock import BEAT
 from app.oracle.space import DEFAULT_VENUE
+from app.oracle.world_data import ECONOMY
 
 
 @dataclass
@@ -54,10 +58,9 @@ async def _record(
     delta: float,
     payload: dict,
     note: str,
-) -> None:
+) -> Transaction:
     """The single write path for ledger rows — always session-scoped."""
-    session.add(
-        Transaction(
+    transaction = Transaction(
             session_id=session_id,
             turn=turn,
             actor_id=actor_id,
@@ -66,8 +69,9 @@ async def _record(
             delta=round(delta, 2),
             payload=payload,
             note=note,
-        )
     )
+    session.add(transaction)
+    return transaction
 
 
 async def do_work(
@@ -126,6 +130,8 @@ async def do_trade(
     good: str | None = None,
     want_good: str | None = None,
 ) -> ActionResult:
+    if target == actor_id:
+        return ActionResult(False, "cannot trade with yourself")
     actor = await _get_agent(session, session_id, actor_id)
     other = await _get_agent(session, session_id, target)
     if actor is None or other is None or not actor.alive or not other.alive:
@@ -423,10 +429,9 @@ async def do_sabotage(
 
 
 async def do_invest(
-    session: AsyncSession, *, session_id: str, turn: int, actor_id: str, amount: float
+    session: AsyncSession, *, session_id: str, turn: int, actor_id: str, amount: float,
+    tick: int | None = None,
 ) -> ActionResult:
-    from app.models.deferred import DeferredAction
-
     actor = await _get_agent(session, session_id, actor_id)
     if actor is None or not actor.alive:
         return ActionResult(False, "actor not alive")
@@ -444,6 +449,7 @@ async def do_invest(
             amount=amount,
             created_turn=turn,
             maturity_turn=maturity,
+            maturity_tick=tick + 5 * BEAT if tick is not None else None,
             payload={},
         )
     )
@@ -461,6 +467,110 @@ async def do_invest(
     return ActionResult(
         True, f"invested ${amount:.2f}, matures turn {maturity}", delta=-amount
     )
+
+
+async def pending_investments(
+    session: AsyncSession, session_id: str, agent_id: str
+) -> list[DeferredAction]:
+    return list((await session.scalars(
+        select(DeferredAction).where(
+            DeferredAction.session_id == session_id,
+            DeferredAction.actor_id == agent_id,
+            DeferredAction.kind == "investment",
+            DeferredAction.resolved.is_(False),
+        ).order_by(DeferredAction.id)
+    )).all())
+
+
+async def do_withdraw(
+    session: AsyncSession, *, session_id: str, turn: int, actor_id: str, amount: float
+) -> ActionResult:
+    actor = await _get_agent(session, session_id, actor_id)
+    if actor is None or not actor.alive or actor.balance <= 0:
+        return ActionResult(False, "actor cannot withdraw")
+    positions = await pending_investments(session, session_id, actor_id)
+    principal = round(sum(row.amount for row in positions), 2)
+    amount = round(amount, 2)
+    if not 0 < amount <= principal:
+        return ActionResult(False, "withdrawal exceeds your pending investment principal")
+
+    remaining = amount
+    for row in positions:
+        if remaining >= row.amount:
+            remaining = round(remaining - row.amount, 2)
+            row.resolved = True
+        else:
+            row.amount = round(row.amount - remaining, 2)
+            break
+        if remaining == 0:
+            break
+
+    actor.balance = round(actor.balance + amount, 2)
+    facts = {"withdrawn": amount, "principal_remaining": round(principal - amount, 2)}
+    note = f"withdrew ${amount:.2f} of pending investment principal"
+    await _record(
+        session, session_id=session_id, turn=turn, actor_id=actor_id,
+        target_id=None, action="withdraw", delta=amount, payload=facts, note=note,
+    )
+    return ActionResult(True, note, delta=amount, payload=facts)
+
+
+async def do_buyout(
+    session: AsyncSession, *, session_id: str, turn: int, actor_id: str,
+    target: str, max_price: float, tick: int | None = None,
+) -> ActionResult:
+    if target == actor_id:
+        return ActionResult(False, "cannot buy yourself out")
+    actor = await _get_agent(session, session_id, actor_id)
+    rival = await _get_agent(session, session_id, target)
+    if actor is None or rival is None or not actor.alive or not rival.alive:
+        return ActionResult(False, "buyout target invalid")
+
+    positions = await pending_investments(session, session_id, target)
+    principal = round(sum(row.amount for row in positions), 2)
+    rival_cash = round(max(rival.balance, 0.0), 2)
+    valuation_cents = round((rival_cash + principal) * 100)
+    price = max(1, math.ceil(valuation_cents * ECONOMY.buyout_multiplier)) / 100
+    facts = {
+        "buyer": actor_id,
+        "target": target,
+        "target_cash": rival_cash,
+        "target_principal": principal,
+        "buyout_price": price,
+        "max_price": max_price,
+    }
+    if actor.balance < price or max_price < price:
+        # A refused offer must not reveal the rival's hidden cash or principal.
+        return ActionResult(False, f"the Bank refused the buyout of {target}", payload=facts)
+
+    cash_change = round(rival_cash - price, 2)
+    actor.balance = round(actor.balance + cash_change, 2)
+    acquired_goods = dict(rival.inventory or {})
+    inventory = dict(actor.inventory or {})
+    for good, quantity in acquired_goods.items():
+        inventory[good] = inventory.get(good, 0) + quantity
+    actor.inventory = inventory
+    for row in positions:
+        row.actor_id = actor_id
+
+    if rival.spouse_id:
+        spouse = await _get_agent(session, session_id, rival.spouse_id)
+        if spouse is not None and spouse.spouse_id == target:
+            spouse.spouse_id = None
+        rival.spouse_id = None
+    rival.alive = False
+    rival.eliminated_at_turn = turn
+    rival.balance = 0.0
+    rival.inventory = dict.fromkeys(acquired_goods, 0)
+
+    facts.update(eliminated=target, acquired_goods=acquired_goods, tick=tick)
+    note = f"bought out {target} for ${price:.2f}; {target} exited"
+    await _record(
+        session, session_id=session_id, turn=turn, actor_id=actor_id,
+        target_id=target, action="buyout", delta=cash_change, payload=facts, note=note,
+    )
+    session.add(WorldEvent(session_id=session_id, turn=turn, kind="buyout", payload=facts))
+    return ActionResult(True, note, delta=cash_change, payload=facts)
 
 
 async def do_steal(
@@ -556,6 +666,7 @@ async def do_lend(
     actor_id: str,
     target: str,
     amount: float,
+    tick: int | None = None,
 ) -> ActionResult:
     from app.models.deferred import DeferredAction
 
@@ -579,6 +690,7 @@ async def do_lend(
             amount=amount,
             created_turn=turn,
             maturity_turn=maturity,
+            maturity_tick=tick + 5 * BEAT if tick is not None else None,
             payload={"repayment": repayment},
         )
     )
@@ -884,6 +996,7 @@ async def do_extort(
     target: str,
     amount: float,
     threat: str = "sabotage",
+    tick: int | None = None,
 ) -> ActionResult:
     actor = await _get_agent(session, session_id, actor_id)
     other = await _get_agent(session, session_id, target)
@@ -895,8 +1008,9 @@ async def do_extort(
         "amount": amount,
         "threat": threat,
         "turn": turn,
+        **({"due_tick": tick + BEAT} if tick is not None else {}),
     }
-    await _record(
+    demand = await _record(
         session,
         session_id=session_id,
         turn=turn,
@@ -907,6 +1021,9 @@ async def do_extort(
         payload={"amount": amount, "threat": threat},
         note=f"extorting {target} for ${amount:.2f} (threat: {threat})",
     )
+    if tick is not None:
+        await session.flush()
+        other.extortion_pending = {**other.extortion_pending, "after_transaction_id": demand.id}
     return ActionResult(True, f"extorting {target} for ${amount:.2f}")
 
 
@@ -1259,6 +1376,7 @@ async def do_stand_for_office(
     turn: int,
     actor_id: str,
     office: str,
+    tick: int | None = None,
 ) -> ActionResult:
     """Take a vacant public office for a fixed term.
 
@@ -1292,6 +1410,7 @@ async def do_stand_for_office(
     else:
         row.holder_id = actor_id
         row.since_turn = turn
+    row.expires_tick = tick + TERM_TURNS * BEAT if tick is not None else None
 
     note = f"took office {office} until turn {turn + TERM_TURNS}"
     session.add(
@@ -1461,6 +1580,8 @@ ACTION_TABLE = {
     "socialize": do_socialize,
     "sabotage": do_sabotage,
     "invest": do_invest,
+    "withdraw": do_withdraw,
+    "buyout": do_buyout,
     "steal": do_steal,
     "lend": do_lend,
     "charity": do_charity,

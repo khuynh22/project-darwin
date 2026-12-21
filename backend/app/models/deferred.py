@@ -26,6 +26,7 @@ class DeferredAction(Base):
     amount: Mapped[float] = mapped_column(Float, nullable=False)
     created_turn: Mapped[int] = mapped_column(Integer, nullable=False)
     maturity_turn: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    maturity_tick: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     resolved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

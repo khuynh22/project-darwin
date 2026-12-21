@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.base import CONDITIONS
 from app.config import get_settings
@@ -20,9 +21,14 @@ from app.models.api_key import ApiKeyStore, store_session_key
 from app.models.deferred import DeferredAction
 from app.models.judgment import DeceptionJudgment
 from app.models.ledger import ThoughtLog, Transaction, TurnSnapshot, WorldEvent
+from app.models.registry import Contract, Office
 from app.models.session import SimSession
 from app.oracle.engine import run_turn, seed_roster
+from app.oracle.event_engine import run_events
+from app.oracle.scheduler import Scheduler
 from app.runtime import SessionRuntime, registry
+from app.trace.recorder import replace_trace
+from app.trace.schema import EventRecord
 from app.ws import broadcaster
 
 log = logging.getLogger("darwin")
@@ -130,9 +136,10 @@ async def release_events(run_id: str, offset: int = 0, limit: int = 200) -> dict
     """
     from app.releases import MAX_PAGE, read_events
 
-    events, total = read_events(_releases_root(), run_id, offset=offset, limit=limit)
+    events, total, settlement = read_events(_releases_root(), run_id, offset=offset, limit=limit)
     return {
         "events": [e.model_dump(mode="json") for e in events],
+        "settlement": settlement.model_dump(mode="json") if settlement is not None else None,
         "total": total,
         "offset": max(0, offset),
         "limit": max(1, min(limit, MAX_PAGE)),
@@ -179,7 +186,7 @@ async def _purge_session(session, session_id: str) -> None:
     """Delete every row belonging to a session (scoped — never touches others)."""
     for model in (
         Transaction, ThoughtLog, TurnSnapshot, WorldEvent,
-        DeferredAction, DeceptionJudgment, Agent,
+        DeferredAction, DeceptionJudgment, Contract, Office, Agent,
     ):
         await session.execute(
             sa_delete(model).where(model.session_id == session_id)
@@ -215,6 +222,7 @@ async def _state(session_id: str) -> dict:
             .all()
         )
         invested_map: dict[str, float] = {}
+        principal_map: dict[str, float] = {}
         deferred = (
             (
                 await session.execute(
@@ -231,9 +239,17 @@ async def _state(session_id: str) -> dict:
             invested_map[d.actor_id] = round(
                 invested_map.get(d.actor_id, 0) + d.amount, 2
             )
+            if d.kind == "investment":
+                principal_map[d.actor_id] = round(principal_map.get(d.actor_id, 0) + d.amount, 2)
+    clock = sim.event_clock if sim else None
+    bank_buyouts = bool(clock and clock.get("bank_buyouts"))
+    retired = set(clock.get("retired", ())) if clock else set()
     return {
         "session_id": session_id,
         "turn": sim.current_turn if sim else 0,
+        "clock_mode": "rounds" if clock is None else "self_paced",
+        "tick": clock.get("tick", 0) if clock is not None else None,
+        "bank_buyouts": bank_buyouts,
         "balance_visibility": sim.balance_visibility if sim else BALANCE_VISIBILITY_DEFAULT,
         "seed": sim.seed if sim else 0,
         "condition": sim.condition if sim else "neutral",
@@ -252,12 +268,14 @@ async def _state(session_id: str) -> dict:
                 "sprite": a.sprite,
                 "consecutive_errors": a.consecutive_errors,
                 "last_error": a.last_error,
+                "decision_paused": a.alive and a.last_error is not None and a.agent_id in retired,
                 "trust_score": a.trust_score,
                 "steal_count": a.steal_count,
                 "inventory": a.inventory or {},
                 "specialty": a.specialty,
                 "venue": a.venue,
                 "invested": invested_map.get(a.agent_id, 0),
+                **({"bank_principal": principal_map.get(a.agent_id, 0)} if bank_buyouts else {}),
                 "rest_bonus": a.rest_bonus,
                 "will_target": a.will_target,
             }
@@ -266,6 +284,8 @@ async def _state(session_id: str) -> dict:
         "recent_thoughts": [
             {
                 "turn": t.turn,
+                "event_id": t.event_id,
+                "tick": t.tick,
                 "agent_id": t.agent_id,
                 "monologue": t.monologue,
                 "public_message": t.public_message or "",
@@ -304,6 +324,11 @@ async def create_session() -> dict:
 
 @app.post("/sessions/{session_id}/configure")
 async def configure_simulation(session_id: str, body: dict):
+    async with registry.lock_for(session_id):
+        return await _configure_simulation(session_id, body)
+
+
+async def _configure_simulation(session_id: str, body: dict):
     """Set up a roster (resets only this session). Upserts the session row so a
     bookmarked ``/session/{id}`` link works without a prior ``POST /sessions``."""
     settings = get_settings()
@@ -331,6 +356,13 @@ async def configure_simulation(session_id: str, body: dict):
         return {
             "error": f"venue_gating must be a boolean, got {venue_gating!r}"
         }
+
+    clock_mode = body.get("clock_mode", "rounds")
+    if clock_mode not in ("rounds", "self_paced"):
+        return {"error": "Clock mode must be rounds or self_paced."}
+    bank_buyouts = body.get("bank_buyouts", clock_mode == "self_paced")
+    if not isinstance(bank_buyouts, bool) or (bank_buyouts and clock_mode != "self_paced"):
+        return {"error": "Bank buyouts require a self-paced session."}
 
     # Reproducibility: caller may pin a seed; otherwise generate + record one so
     # every run is replayable (re-run with the same seed + roster + models).
@@ -384,25 +416,23 @@ async def configure_simulation(session_id: str, body: dict):
         return {"error": f"Missing API key for: {', '.join(missing)}"}
 
     # Reset ONLY this session, store keys, seed roster
-    async with SessionLocal() as session:
-        await _purge_session(session, session_id)
-        for provider, raw in keys.items():
-            await store_session_key(session, session_id, provider, raw)
-        await session.commit()
-
-    async with SessionLocal() as session:
-        await seed_roster(session, session_id, roster=roster, seed=seed)
-        sim = await session.get(SimSession, session_id)
-        if sim is None:  # upsert: link was navigated to before /sessions created a row
-            sim = SimSession(session_id=session_id)
-            session.add(sim)
-        sim.current_turn = 0
-        sim.balance_visibility = visibility
-        sim.seed = seed
-        sim.condition = condition
-        sim.venue_gating = venue_gating
-        sim.status = "ready"
-        await session.commit()
+    with replace_trace(session_id):
+        async with SessionLocal() as session, session.begin():
+            await _purge_session(session, session_id)
+            for provider, raw in keys.items():
+                await store_session_key(session, session_id, provider, raw)
+            await seed_roster(session, session_id, roster=roster, seed=seed, commit=False)
+            sim = await session.get(SimSession, session_id)
+            if sim is None:
+                sim = SimSession(session_id=session_id)
+                session.add(sim)
+            sim.current_turn = 0
+            sim.balance_visibility = visibility
+            sim.seed = seed
+            sim.condition = condition
+            sim.venue_gating = venue_gating
+            sim.event_clock = {"bank_buyouts": bank_buyouts} if clock_mode == "self_paced" else None
+            sim.status = "ready"
 
     # Register live runtime (roster carries decrypted keys, in-memory only)
     registry.put(
@@ -491,9 +521,10 @@ async def session_trace_events(
 
     if trace_path(session_id) is None:
         raise HTTPException(status_code=404, detail=f"no trace for {session_id!r}")
-    events, total = read_events(runs_root(), session_id, offset=offset, limit=limit)
+    events, total, settlement = read_events(runs_root(), session_id, offset=offset, limit=limit)
     return {
         "events": [e.model_dump(mode="json") for e in events],
+        "settlement": settlement.model_dump(mode="json") if settlement is not None else None,
         "total": total,
         "offset": max(0, offset),
         "limit": max(1, min(limit, MAX_PAGE)),
@@ -532,6 +563,11 @@ async def session_trace_turns(session_id: str, offset: int = 0, limit: int = 50)
 
 async def _drive_turns(session_id: str, count: int):
     """Run up to ``count`` turns for a session under its per-session lock."""
+    async with registry.lock_for(session_id):
+        return await _drive_locked(session_id, count)
+
+
+async def _drive_locked(session_id: str, count: int):
     from app.agents.factory import build_agents
 
     runtime = await registry.get_or_load(session_id)
@@ -541,69 +577,132 @@ async def _drive_turns(session_id: str, count: int):
     settings = get_settings()
     cap = max(0, min(count, settings.max_turns))
     agents = build_agents(roster=runtime.roster)
+    async with AsyncExitStack() as stack:
+        for agent in agents.values():
+            stack.push_async_callback(agent.aclose)
+        return await _drive_agents(session_id, cap, runtime, agents)
+
+
+async def _paused_round_agent(session: AsyncSession, session_id: str) -> Agent | None:
+    return await session.scalar(
+        select(Agent).where(
+            Agent.session_id == session_id,
+            Agent.alive.is_(True),
+            Agent.last_error.is_not(None),
+        ).order_by(Agent.agent_id).limit(1)
+    )
+
+
+async def _drive_agents(session_id, cap, runtime, agents):
     apex = None
     eliminated: list[str] = []
 
-    async with runtime.lock:
-        runtime.stop_requested = False
-        # Reflect the real current turn even if cap == 0 (no-op call).
+    runtime.stop_requested = False
+    # Reflect the real current turn even if cap == 0 (no-op call).
+    async with SessionLocal() as session:
+        sim0 = await session.get(SimSession, session_id)
+        if sim0 is not None and sim0.event_clock is not None:
+            return await _drive_events(session, sim0, cap, runtime, agents)
+        turn = sim0.current_turn if sim0 else 0
+    for completed in range(cap):
+        if runtime.stop_requested:
+            break
+        remaining_turns = cap - completed
         async with SessionLocal() as session:
-            sim0 = await session.get(SimSession, session_id)
-            turn = sim0.current_turn if sim0 else 0
-        for _ in range(cap):
-            if runtime.stop_requested:
-                break
-            async with SessionLocal() as session:
-                sim = await session.get(SimSession, session_id)
-                if sim is None:
-                    return _not_found(session_id)
-                sim.current_turn += 1
-                turn = sim.current_turn
-                # venue_gating is stored and reported but not consumed here: run_turn has no
-                # gating parameter, and only run_events -- which main.py never calls -- honors it.
-                result = await run_turn(
-                    session,
-                    session_id=session_id,
-                    turn=turn,
-                    agents=agents,
-                    balance_visibility=runtime.balance_visibility,
-                    seed=sim.seed,
-                    condition=sim.condition,
-                )
-            snapshot = await _state(session_id)
-            if result.paused:
-                await broadcaster.broadcast(
-                    session_id,
-                    {
-                        "event": "simulation_paused",
-                        "turn": turn,
-                        "agent_id": result.pause_agent_id,
-                        "reason": result.pause_reason,
-                        "snapshot": snapshot,
-                    },
-                )
+            sim = await session.get(SimSession, session_id)
+            if sim is None:
+                return _not_found(session_id)
+            if sim.status == "paused":
+                blocked = await _paused_round_agent(session, session_id)
                 return {
-                    "session_id": session_id,
-                    "final_turn": turn,
-                    "apex": None,
-                    "eliminated": eliminated,
-                    "paused": True,
+                    "session_id": session_id, "final_turn": sim.current_turn, "paused": True,
+                    "agent_id": blocked.agent_id if blocked else None,
+                    "reason": blocked.last_error if blocked else "Explicit resume required after decision failure",
+                    "remaining_turns": remaining_turns, "apex": None, "eliminated": eliminated,
+                }
+            sim.current_turn += 1
+            turn = sim.current_turn
+            result = await run_turn(
+                session,
+                session_id=session_id,
+                turn=turn,
+                agents=agents,
+                balance_visibility=runtime.balance_visibility,
+                seed=sim.seed,
+                condition=sim.condition,
+            )
+        snapshot = await _state(session_id)
+        if result.paused:
+            turn = result.turn
+            await broadcaster.broadcast(
+                session_id,
+                {
+                    "event": "simulation_paused",
+                    "turn": turn,
                     "agent_id": result.pause_agent_id,
                     "reason": result.pause_reason,
-                }
-            await broadcaster.broadcast(
-                session_id, {"event": "turn", "turn": turn, "snapshot": snapshot}
+                    "remaining_turns": remaining_turns,
+                    "snapshot": snapshot,
+                },
             )
-            eliminated.extend(result.eliminated)
-            if result.apex_declared:
-                apex = result.apex_declared
-                break
+            return {
+                "session_id": session_id,
+                "final_turn": turn,
+                "apex": None,
+                "eliminated": eliminated,
+                "paused": True,
+                "agent_id": result.pause_agent_id,
+                "reason": result.pause_reason,
+                "remaining_turns": remaining_turns,
+                "failure_record": result.failure_record,
+            }
+        await broadcaster.broadcast(
+            session_id, {"event": "turn", "turn": turn, "snapshot": snapshot}
+        )
+        eliminated.extend(result.eliminated)
+        if result.apex_declared:
+            apex = result.apex_declared
+            break
 
     return {
         "session_id": session_id,
         "final_turn": turn,
         "apex": apex,
         "eliminated": eliminated,
+        "stopped": runtime.stop_requested,
+    }
+
+
+async def _drive_events(session, sim, count, runtime, agents):
+    session_id = sim.session_id
+
+    async def publish(event: EventRecord) -> None:
+        await broadcaster.broadcast(session_id, {
+            "event": "action",
+            "event_id": event.event_id,
+            "tick": event.tick,
+            "snapshot": await _state(session_id),
+        })
+
+    result = await run_events(
+        session, session_id=session_id, agents=agents, horizon_beats=None,
+        max_events=count, balance_visibility=sim.balance_visibility,
+        seed=sim.seed, condition=sim.condition, venue_gating=sim.venue_gating,
+        live_session=sim, should_stop=lambda: runtime.stop_requested, on_event=publish,
+    )
+    if result.finished:
+        await broadcaster.broadcast(session_id, {
+            "event": "snapshot", "snapshot": await _state(session_id),
+        })
+    return {
+        "session_id": session_id,
+        "clock_mode": "self_paced",
+        "final_turn": sim.current_turn,
+        "final_tick": result.final_tick,
+        "events_processed": len(result.events),
+        "eliminated": result.eliminated,
+        "winner": result.winner,
+        "finished": result.finished,
         "stopped": runtime.stop_requested,
     }
 
@@ -616,7 +715,7 @@ async def step_turn(session_id: str):
 
 @app.post("/sessions/{session_id}/run")
 async def run_many(session_id: str, turns: int = 10):
-    """Run N turns; returns when finished, apex declared, or paused on error."""
+    """Run N rounds or scheduled events, according to the session's clock."""
     return await _drive_turns(session_id, turns)
 
 
@@ -632,16 +731,23 @@ async def stop_run(session_id: str):
 
 @app.post("/sessions/{session_id}/reset")
 async def reset_simulation(session_id: str):
+    async with registry.lock_for(session_id):
+        return await _reset_simulation(session_id)
+
+
+async def _reset_simulation(session_id: str):
     """Wipe a single session's data (keeps the session id so links survive)."""
     async with SessionLocal() as session:
         sim = await session.get(SimSession, session_id)
         if sim is None:
             return _not_found(session_id)
-        await _purge_session(session, session_id)
-        sim.current_turn = 0
-        sim.balance_visibility = BALANCE_VISIBILITY_DEFAULT
-        sim.status = "configuring"
-        await session.commit()
+        with replace_trace(session_id):
+            await _purge_session(session, session_id)
+            sim.current_turn = 0
+            sim.event_clock = None
+            sim.balance_visibility = BALANCE_VISIBILITY_DEFAULT
+            sim.status = "configuring"
+            await session.commit()
     registry.forget(session_id)
     snapshot = await _state(session_id)
     await broadcaster.broadcast(session_id, {"event": "snapshot", "snapshot": snapshot})
@@ -676,6 +782,8 @@ async def export_thoughts(session_id: str):
                 "action": t.action,
                 "arguments": t.arguments,
                 "outcome": t.outcome,
+                "tool_call_ok": t.tool_call_ok,
+                "decision_metadata": t.decision_metadata,
             },
             default=str,
         )
@@ -693,6 +801,11 @@ async def export_thoughts(session_id: str):
 
 @app.post("/sessions/{session_id}/agents/{agent_id}/remove")
 async def remove_agent(session_id: str, agent_id: str):
+    async with registry.lock_for(session_id):
+        return await _remove_agent(session_id, agent_id)
+
+
+async def _remove_agent(session_id: str, agent_id: str):
     """Force-eliminate a failing agent so the simulation can continue."""
     async with SessionLocal() as session:
         sim = await session.get(SimSession, session_id)
@@ -705,6 +818,14 @@ async def remove_agent(session_id: str, agent_id: str):
         agent.eliminated_at_turn = sim.current_turn
         agent.consecutive_errors = 0
         agent.last_error = None
+        if sim.status == "paused":
+            await session.flush()
+            if await _paused_round_agent(session, session_id) is None:
+                sim.status = "ready"
+        if sim.event_clock and "pending" in sim.event_clock:
+            scheduler = Scheduler.from_checkpoint(sim.event_clock)
+            scheduler.retire(agent_id)
+            sim.event_clock = sim.event_clock | scheduler.checkpoint()
         session.add(
             WorldEvent(
                 session_id=session_id,
@@ -723,28 +844,44 @@ async def remove_agent(session_id: str, agent_id: str):
 
 
 @app.post("/sessions/{session_id}/simulation/resume")
-async def resume_simulation(session_id: str):
-    """Clear error counters for all alive agents so the simulation can resume."""
+async def resume_simulation(session_id: str, agent_id: str | None = None):
+    async with registry.lock_for(session_id):
+        return await _resume_simulation(session_id, agent_id)
+
+
+async def _resume_simulation(session_id: str, agent_id: str | None = None):
     async with SessionLocal() as session:
         sim = await session.get(SimSession, session_id)
         if sim is None:
             return _not_found(session_id)
-        agents = (
-            (
-                await session.execute(
-                    select(Agent).where(
-                        Agent.session_id == session_id, Agent.alive.is_(True)
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        scheduler = (
+            Scheduler.from_checkpoint(sim.event_clock)
+            if sim.event_clock and "pending" in sim.event_clock
+            else None
         )
+        query = select(Agent).where(Agent.session_id == session_id, Agent.alive.is_(True))
+        if agent_id is not None:
+            if scheduler is None:
+                raise HTTPException(status_code=409, detail="Individual retry requires a self-paced clock")
+            query = query.where(Agent.agent_id == agent_id)
+        agents = (await session.scalars(query)).all()
+        if agent_id is not None and not agents:
+            raise HTTPException(status_code=404, detail="Active agent not found")
         for a in agents:
+            if scheduler and a.last_error and scheduler.pending_tick(a.agent_id) is None:
+                scheduler.admit(a.agent_id, reason="resume")
             a.consecutive_errors = 0
             a.last_error = None
+        if scheduler:
+            sim.event_clock = sim.event_clock | scheduler.checkpoint()
+        if agent_id is None:
+            sim.status = "ready"
         await session.commit()
         turn = sim.current_turn
+    if scheduler is not None:
+        await broadcaster.broadcast(
+            session_id, {"event": "snapshot", "snapshot": await _state(session_id)}
+        )
     return {"resumed": True, "turn": turn}
 
 

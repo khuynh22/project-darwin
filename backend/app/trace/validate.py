@@ -9,7 +9,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from app.trace.schema import RunManifest, TurnRecord, WorldRecord, parse_record
+from app.trace.schema import (
+    EventRecord,
+    RunManifest,
+    TerminalSettlementRecord,
+    TurnRecord,
+    WorldRecord,
+    parse_record,
+)
 
 MAX_ERRORS = 50
 
@@ -42,11 +49,16 @@ class ValidationReport:
 def validate_trace(path: Path) -> ValidationReport:
     report = ValidationReport()
     manifest: RunManifest | None = None
+    last_event_id, last_tick = 0, 0
+    settled = False
 
     with Path(path).open(encoding="utf-8") as fh:
         for lineno, line in enumerate(fh, start=1):
             line = line.strip()
             if not line:
+                continue
+            if settled:
+                report.fail(f"line {lineno}: record after terminal settlement")
                 continue
             try:
                 record = parse_record(json.loads(line))
@@ -78,7 +90,25 @@ def validate_trace(path: Path) -> ValidationReport:
                     )
                 continue
 
+            if isinstance(record, TerminalSettlementRecord):
+                settled = True
+                survivors = [a.agent_id for a in record.agents if a.alive]
+                if not manifest.bank_buyouts or record.tick < last_tick:
+                    report.fail(f"line {lineno}: invalid terminal settlement clock or condition")
+                if survivors != ([record.winner] if record.winner is not None else []):
+                    report.fail(f"line {lineno}: winner does not match settlement survivors")
+                if sorted(a.agent_id for a in record.agents) != sorted(manifest.lifespans()):
+                    report.fail(f"line {lineno}: settlement roster does not match the manifest")
+                continue
+
             report.n_turns += 1
+            if isinstance(record, EventRecord):
+                if record.agent_id not in manifest.lifespans():
+                    report.fail(f"line {lineno}: event for unknown agent {record.agent_id!r}")
+                if record.event_id <= last_event_id or record.tick < last_tick or record.agent_seq < 1:
+                    report.fail(f"line {lineno}: invalid event order or sequence")
+                last_event_id, last_tick = record.event_id, record.tick
+                continue
             _check_turn(record, manifest, lineno, report)
 
     if manifest is None:

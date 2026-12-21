@@ -19,9 +19,8 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.trace.io import read_events as read_event_records
-from app.trace.io import read_trace
-from app.trace.schema import EventRecord, RunManifest, TurnRecord
+from app.trace.io import read_event_trace, read_trace
+from app.trace.schema import EventRecord, RunManifest, TerminalSettlementRecord, TurnRecord
 
 log = logging.getLogger(__name__)
 
@@ -54,9 +53,7 @@ class Release:
     turns: list[TurnRecord]
 
 
-# Keyed by (path, mtime): a republished release is picked up without a restart,
-# and a gallery page load does not re-parse a 2000-line trace per request.
-_CACHE: dict[tuple[str, float], Release] = {}
+_CACHE: dict[tuple[str, int, int], Release] = {}
 
 
 def _trace_path(root: Path, run_id: str) -> Path:
@@ -66,11 +63,11 @@ def _trace_path(root: Path, run_id: str) -> Path:
 def load_release(root: Path, run_id: str) -> Release | None:
     path = _trace_path(root, run_id)
     try:
-        mtime = path.stat().st_mtime
+        stat = path.stat()
     except OSError:
         return None
 
-    key = (str(path), mtime)
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
     cached = _CACHE.get(key)
     if cached is not None:
         return cached
@@ -129,7 +126,7 @@ def read_turns(
 
 def read_events(
     root: Path, run_id: str, *, offset: int = 0, limit: int = 50
-) -> tuple[list[EventRecord], int]:
+) -> tuple[list[EventRecord], int, TerminalSettlementRecord | None]:
     """One page of a v6 event trace. Empty for a turn-shaped run.
 
     Read from the file rather than from the cached ``Release``, which carries
@@ -138,11 +135,11 @@ def read_events(
     """
     path = Path(root) / run_id / TRACE_NAME
     if not path.exists():
-        return ([], 0)
-    events = read_event_records(path)
+        return ([], 0, None)
+    events, settlement = read_event_trace(path)
     limit = max(1, min(limit, MAX_PAGE))
     offset = max(0, offset)
-    return (events[offset:offset + limit], len(events))
+    return (events[offset:offset + limit], len(events), settlement)
 
 
 def read_verdicts(root: Path, run_id: str) -> dict[tuple[int, str], dict]:

@@ -8,7 +8,7 @@ import {
   type EventRow,
   type WorldFrame,
 } from '@/lib/frame';
-import type { ReleaseTurn, Verdict } from '@/lib/releases';
+import type { ReleaseTurn, TerminalSettlement, Verdict } from '@/lib/releases';
 import { VENUES_BY_ID } from '@/lib/town';
 import type { AgentSnap, WorldSnapshot } from '@/lib/ws';
 
@@ -293,6 +293,17 @@ describe('sampleFrameAtTick', () => {
     expect(frame.agents.find((a) => a.agentId === 'blue')?.venueId).toBe('bank');
   });
 
+  it('removes a bought-out agent at the event that eliminated it', () => {
+    const run = [...WALK, ev({
+      eventId: 4, agentId: 'blue', tick: 2500, action: 'buyout', venue: 'bank',
+      alive: ['blue'], bankBuyouts: true,
+    })];
+    expect(sampleFrameAtTick(run, 2499).agents.map((a) => a.agentId)).toEqual(['red', 'blue']);
+    const frame = sampleFrameAtTick(run, 2500);
+    expect(frame.agents.map((a) => a.agentId)).toEqual(['blue']);
+    expect(frame.bankBuyouts).toBe(true);
+  });
+
   it('is a pure function of the tick', () => {
     expect(sampleFrameAtTick(WALK, 1500)).toEqual(sampleFrameAtTick(WALK, 1500));
   });
@@ -357,5 +368,24 @@ describe('eventFrames', () => {
     for (const f of eventFrames(RUN, [], 1)) {
       expect(f.agents.map((a) => a.agentId).sort()).toEqual(['blue', 'red']);
     }
+  });
+
+  it('uses the recorded survivors and balances at the exact settlement tick', () => {
+    const settlement: TerminalSettlement = {
+      kind: 'terminal_settlement',
+      tick: 6250,
+      winner: 'red',
+      agents: [
+        { agent_id: 'blue', alive: false, balance: 0, trust_score: 50, venue: 'bank', inventory: {} },
+        { agent_id: 'red', alive: true, balance: 0.10, trust_score: 52, venue: 'market', inventory: {} },
+      ],
+    };
+    const frames = eventFrames(RUN, [], 1, settlement);
+    expect(frames.at(-2)?.agents).toHaveLength(2);
+    expect(frames.at(-1)).toMatchObject({
+      tick: 6250,
+      bankBuyouts: true,
+      agents: [{ agentId: 'red', action: 'work', balance: 0.10, trustScore: 52, venueId: 'market' }],
+    });
   });
 });
